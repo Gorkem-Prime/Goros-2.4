@@ -1,0 +1,32 @@
+GOROS 2.4 - CRASH / MASAUSTU / AG DÜZELTMELERI
+
+1) PE64 #UD crash:
+   kernel/loader/pe64.c artik libgcc_s_seh-1.dll ve libwinpthread-1.dll icin
+   DllMain giris noktasini cagrimiyor; GNU runtime DLL entry point'lerinin bu
+   minimal Win32/SEH ortaminda #UD olusturdugu loga acikca yaziliyor.
+   Bu, cokusun goruldugu baslatma cagrisini atlar; GNU runtime'in tum
+   fonksiyonlarinin uyumlu oldugunu garanti etmez. Kalici cozum icin Windows
+   x64 SEH, TEB/TLS ve runtime init desteği gerekir.
+
+2) Gorev cubugu aglari:
+   Sahte SSID'ler ve kaynak koda gomulu sahte Wi-Fi sifreleri kaldirildi.
+   Ag paneli artik cekirdek tarafindan algilanan NIC durumunu gosterir. QEMU
+   varsayilan RTL8139/E1000 Ethernet agi gercek ag trafigi icin kullanilabilir.
+   Gercek yakin Wi-Fi SSID tarama ve WPA/WPA2 sifre ile baglanma henuz yoktur:
+   bunun icin desteklenen Wi-Fi donanim surucusu, 802.11 tarama ve WPA supplicant
+   gerekir. Mevcut QEMU makine RTL8139 Ethernet aygiti kullaniyor.
+
+3) Denetim Masasi:
+   Masaustune Denetim Masasi girisi eklendi (mevcut ekran/tema/sistem ayarlari).
+
+4) Dosya silme:
+   Dosya Gezgini'ndeki secili dosyayi Geri Donusum Kutusu'na tasima ve Geri
+   Donusum Kutusu uygulamasindan kalici silme akisi projede mevcut; korundu.
+
+Derleme:
+   make
+Olusturulan ELF: goros.elf
+
+Not: Kernel derlemesi basarili oldu. QEMU icinde GorkemNET.exe calistirilmasi
+bu ortamda otomatik olarak test edilmedi; crash'in tamamen giderildigi iddia
+edilmemelidir. Eger #UD devam ederse yeni RIP ve log gerekli.
