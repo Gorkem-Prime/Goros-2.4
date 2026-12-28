@@ -257,11 +257,14 @@ uint64_t win32_resolve_import(const char* dll_name, const char* func_name);
 uint32_t win32_get_last_error(void);
 void     win32_set_last_error(uint32_t err);
 void     win32_exit_process_notify(int exit_code) GOROS_NORETURN;
+void     win32_set_stdout_hook(void (*hook)(char ch, void* ctx), void* ctx);
+void     win32_stdout_emit_char(char ch);
 
 /* PE32+ Yukleyici arayuzu (kernel/loader/pe64.c) */
 int pe64_validate(const uint8_t* data, size_t size);
 int pe64_load_from_memory(const uint8_t* data, size_t size, const char* cmdline, pe64_image_info_t* out_info);
 int pe64_load_from_vfs(const char* path, pe64_image_info_t* out_info);
 int pe64_exec(const char* path, int* out_exit_code);
+int pe64_exec_args(const char* path, const char* cmdline, int* out_exit_code);
 
 #endif /* GOROS_PE64_H */

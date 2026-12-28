@@ -180,6 +180,7 @@ int      tcpip_udp_bind(uint16_t port, net_udp_rx_cb callback);
 int      tcpip_udp_send(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
                         const void* data, uint32_t length);
 int      tcpip_dns_resolve(const char* hostname, uint32_t* out_ip, uint32_t timeout_ms);
+int      tcpip_dhcp_acquire(uint32_t timeout_ms);
 int      tcpip_tcp_connect(uint32_t dst_ip, uint16_t dst_port, uint32_t timeout_ms);
 int      tcpip_tcp_send(int sock, const void* data, uint32_t length);
 int      tcpip_tcp_recv(int sock, void* buf, uint32_t max_len, uint32_t timeout_ms);

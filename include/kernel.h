@@ -178,7 +178,7 @@ void kprintf(const char* format, ...);
 
 #define PROCESS_MAX       32
 #define THREAD_MAX        64
-#define THREAD_STACK_SIZE (16 * 1024)
+#define THREAD_STACK_SIZE (64 * 1024)
 #define SCHEDULER_HZ      1000
 
 typedef enum
@@ -547,6 +547,7 @@ gui_window_t* controlpanel_open_item(const char* title);
 gui_window_t* taskmanager_open(void);
 int taskmanager_is_open(void);
 gui_window_t* terminal_open(void);
+gui_window_t* terminal_open_at(const char* initial_path);
 gui_window_t* recycle_bin_open(void);
 gui_window_t* browser_open(void);
 gui_window_t* notepad_open(void);

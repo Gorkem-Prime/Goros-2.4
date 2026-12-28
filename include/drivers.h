@@ -97,6 +97,8 @@ int framebuffer_initialize(uint64_t address, uint32_t width, uint32_t height,
 int framebuffer_initialize_qemu(void);
 int framebuffer_initialize_ramfb(void);
 int framebuffer_set_mode(uint32_t width, uint32_t height);
+int framebuffer_can_set_mode(uint32_t width, uint32_t height);
+const char* framebuffer_get_backend_name(void);
 int framebuffer_is_ready(void);
 const framebuffer_info_t* framebuffer_get_info(void);
 void framebuffer_clear(uint32_t color);
@@ -165,6 +167,8 @@ typedef struct
 #define KEY_PGDN    ((char)0x88)
 
 int keyboard_initialize(void);
+void keyboard_process_scancode(uint8_t scancode);
+void keyboard_poll(void);
 int keyboard_get_event(keyboard_event_t* event);
 char keyboard_getchar(void);
 int keyboard_is_key_pressed(uint8_t scancode);
@@ -222,6 +226,9 @@ int audio_play_wav_memory(const uint8_t* wav, size_t length);
 void audio_tick(void);
 int audio_play_notification(void);
 int audio_play_error(void);
+int audio_play_usb_connect(void);
+int audio_play_usb_disconnect(void);
+const char* audio_get_backend_name(void);
 void audio_set_volume(uint8_t volume);
 uint8_t audio_get_volume(void);
 void audio_set_muted(int muted);
