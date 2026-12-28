@@ -108,6 +108,8 @@ boot_after_hdr:
     xorw %ax, %ax
     movw %ax, %ds
     movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
     movw %ax, %ss
     movw $0x7C00, %sp
 
@@ -129,8 +131,57 @@ boot_after_hdr:
     hlt
     jmp  .halt
 
-/* 3. Tum kernel yuklendi: temiz 32-bit PM -> 64-bit Long Mode gecisi */
+/* 3. Tum kernel yuklendi: VMware/VBox/PC icin opsiyonel VBE 1024x768 framebuffer hazirla */
 .load_done:
+    xorw %ax, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movl $0, 0x8000             /* VBE handoff magic temizle */
+
+    /* VBE Mod 0x118 (1024x768) bilgisini 0x8100'e sorgula */
+    movw $0x4F01, %ax
+    movw $0x0118, %cx
+    movw $0x8100, %di
+    sti
+    int  $0x10
+    cli
+    cmpw $0x004F, %ax
+    jne  .vbe_skip
+
+    /* Linear framebuffer biti (bit 7 = 0x80) ve bpp >= 24 kontrolu */
+    movw 0x8100, %ax
+    testw $0x0080, %ax
+    jz   .vbe_skip
+    movb 0x8119, %al            /* bits per pixel */
+    cmpb $24, %al
+    jb   .vbe_skip
+    movl 0x8128, %eax           /* phys_base_ptr */
+    testl %eax, %eax
+    jz   .vbe_skip
+
+    /* VBE modu etkinlestir (0x4118 = LFB) */
+    movw $0x4F02, %ax
+    movw $0x4118, %bx
+    sti
+    int  $0x10
+    cli
+    cmpw $0x004F, %ax
+    jne  .vbe_skip
+
+    /* 0x8000'e GOROS VBE handoff blogunu yaz */
+    movl $0x32454256, 0x8000    /* magic = 'VBE2' */
+    movl 0x8128, %eax
+    movl %eax, 0x8004           /* phys addr */
+    movzwl 0x8112, %eax         /* width */
+    movl %eax, 0x8008
+    movzwl 0x8114, %eax         /* height */
+    movl %eax, 0x800C
+    movzwl 0x8110, %eax         /* pitch (bytesPerScanLine) */
+    movl %eax, 0x8010
+    movzbl 0x8119, %eax         /* bpp */
+    movl %eax, 0x8014
+
+.vbe_skip:
     cli
     lgdt gdtr_32
     movl %cr0, %eax

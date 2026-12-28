@@ -116,10 +116,15 @@ static int display_config_valid(const display_config_file_t* saved)
         saved->version != DISPLAY_CONFIG_VERSION)
         return 0;
 
-    int mode_ok = (saved->width == 800 && saved->height == 600) ||
+    int mode_ok = (saved->width == 640 && saved->height == 480) ||
+                  (saved->width == 800 && saved->height == 600) ||
                   (saved->width == 1024 && saved->height == 768) ||
                   (saved->width == 1280 && saved->height == 720) ||
+                  (saved->width == 1280 && saved->height == 800) ||
+                  (saved->width == 1366 && saved->height == 768) ||
+                  (saved->width == 1440 && saved->height == 900) ||
                   (saved->width == 1600 && saved->height == 900) ||
+                  (saved->width == 1680 && saved->height == 1050) ||
                   (saved->width == 1920 && saved->height == 1080);
     return mode_ok && (saved->scale == 100 || saved->scale == 125 || saved->scale == 150);
 }

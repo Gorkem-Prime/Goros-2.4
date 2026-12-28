@@ -32,8 +32,11 @@ static void init_thread_entry(void* argument)
             compositor_render();
         }
         if (++frames == 1)
+        {
             log_info("init: ilk masaustu karesi cizildi (pixel 8,8=0x%08x)",
                      framebuffer_get_pixel(8, 8));
+            audio_play_boot_wav();
+        }
         /* PE uygulamalari acilis sirasinda otomatik calistirilmaz.
          * Kullanici Dosya Yoneticisi'nden uygulamayi acmalidir. */
         thread_sleep(8);
@@ -212,8 +215,6 @@ void system_initialize(void)
     uint32_t saved_scale = (uint32_t)config_get_int("display.scale", 100);
     if (graphics_set_scale(saved_scale) != GOROS_OK)
         graphics_set_scale(100);
-
-    audio_play_boot_wav();
 
     /* GUI */
     theme_initialize();

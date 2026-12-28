@@ -67,7 +67,33 @@ def both32(v: int) -> bytes:
     return struct.pack("<I", v) + struct.pack(">I", v)
 
 
-def build_pvd(total_sectors: int, vol_id: str = "GOROS_2_4") -> bytes:
+def build_dir_record(name_bytes: bytes, lba: int, size: int, is_dir: bool) -> bytes:
+    name_len = len(name_bytes)
+    rec_len = 33 + name_len
+    if rec_len % 2 == 1:
+        rec_len += 1
+    rec = bytearray(rec_len)
+    rec[0] = rec_len
+    rec[2:10] = both32(lba)
+    rec[10:18] = both32(size)
+    rec[25] = 0x02 if is_dir else 0x00
+    rec[28:32] = both16(1)
+    rec[32] = name_len
+    rec[33 : 33 + name_len] = name_bytes
+    return bytes(rec)
+
+
+def build_root_dir(root_lba: int) -> bytes:
+    """Valid ISO 9660 root directory containing '.' and '..' (required by VMware BIOS)."""
+    sec = bytearray(SECTOR)
+    dot = build_dir_record(b"\x00", root_lba, SECTOR, True)
+    dotdot = build_dir_record(b"\x01", root_lba, SECTOR, True)
+    sec[0 : len(dot)] = dot
+    sec[len(dot) : len(dot) + len(dotdot)] = dotdot
+    return bytes(sec)
+
+
+def build_pvd(total_sectors: int, root_lba: int, vol_id: str = "GOROS_2_4") -> bytes:
     pvd = bytearray(SECTOR)
     pvd[0] = 1
     pvd[1:6] = b"CD001"
@@ -78,15 +104,8 @@ def build_pvd(total_sectors: int, vol_id: str = "GOROS_2_4") -> bytes:
     pvd[120:124] = both16(1)
     pvd[124:128] = both16(1)
     pvd[128:132] = both16(SECTOR)
-    # Root directory record (LBA 20 yok, basit bos root LBA 15)
-    root = bytearray(34)
-    root[0] = 34
-    root[2:10] = both32(15)
-    root[10:18] = both32(SECTOR)
-    root[25] = 0x02  # directory flag
-    root[32] = 1
-    root[33] = 0
-    pvd[156:190] = root
+    root = build_dir_record(b"\x00", root_lba, SECTOR, True)
+    pvd[156 : 156 + len(root)] = root
     pvd[881] = 1
     return bytes(pvd)
 
@@ -152,26 +171,28 @@ def main():
     if magic_pos < 0:
         raise ValueError("Bootloader icinde 'GORO' patch imzasi bulunamadi.")
 
-    boot_lba = 20
-    kernel_lba = 21
+    root_lba = 19
+    catalog_lba = 20
+    boot_lba = 21
+    kernel_lba = 22
     struct.pack_into("<IIII", boot_bin, magic_pos + 4, kernel_lba, kernel_sectors, load_base, entry_addr)
     boot_padded = pad_sector(bytes(boot_bin))
 
     total_sectors = kernel_lba + kernel_sectors
-    catalog_lba = 19
 
     iso = bytearray()
     iso += b"\x00" * (16 * SECTOR)                  # LBA 0..15: System area
-    iso += build_pvd(total_sectors)                 # LBA 16: PVD
+    iso += build_pvd(total_sectors, root_lba)       # LBA 16: PVD
     iso += build_boot_record(catalog_lba)           # LBA 17: El-Torito BRVD
     iso += build_terminator()                       # LBA 18: VDST
-    iso += build_boot_catalog(boot_lba, 4)          # LBA 19: Boot Catalog
-    iso += boot_padded                              # LBA 20: Bootloader
-    iso += kernel_padded                            # LBA 21+: Kernel
+    iso += build_root_dir(root_lba)                 # LBA 19: Root Directory ('.' & '..')
+    iso += build_boot_catalog(boot_lba, 4)          # LBA 20: Boot Catalog
+    iso += boot_padded                              # LBA 21: Bootloader
+    iso += kernel_padded                            # LBA 22+: Kernel
 
     iso_path.parent.mkdir(parents=True, exist_ok=True)
     iso_path.write_bytes(iso)
-    print(f"[OK] GRUB'suz ISO olusturuldu: {iso_path}")
+    print(f"[OK] GRUB'suz ISO olusturuldu (VMware/VBox/QEMU uyumlu): {iso_path}")
     print(f"     Boyut: {len(iso)} bayt ({total_sectors} sektor)")
     print(f"     Kernel yukleme adresi: 0x{load_base:08X}, giris (_start): 0x{entry_addr:08X}")
     print(f"     Kernel sektor sayisi: {kernel_sectors} (LBA {kernel_lba})")
