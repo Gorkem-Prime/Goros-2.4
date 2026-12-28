@@ -1,0 +1,62 @@
+[0.000] [INFO] FW_CFG imza: %.4s
+[0.000] [INFO] FW_CFG ID: 03 00 00 00
+[0.000] [INFO] FW_CFG: etc/ramfb selector=0x0026
+[0.000] [INFO] RAMFB: yuzey=0x486e000 boyut=1024x768 stride=4096
+[0.000] [INFO] FW_CFG DMA port imza: 0x554d4551 0x47464320 hedef=0x5057020
+[0.000] [INFO] FW_CFG DMA sonuc: 0 (control=0x00000000)
+[0.000] [INFO] QEMU RAMFB hazir: 1024x768 pitch=4096 bpp=32 @ 0x486e000
+[0.000] [INFO] Grafik sistemi hazir: 1024x768 (100%)
+[0.000] [INFO] GOROS 2.4 baslatiliyor (x86_64)
+[0.000] [INFO] CPU: AuthenticAMD
+[0.000] [INFO] Bellek: 1884 MiB serbest
+[0.000] [INFO] ACPI hazir, CPU sayisi: 1
+[0.000] [INFO] ATA surucusu hazir (131072 sektor)
+[0.000] [INFO] PS/2 fare etkin: IRQ12 + polling, paket=4 bayt, ID=3, wheel=aktif, vbox_abs=yok
+[0.000] [INFO] Fare girisi hazir (IRQ12 + polling)
+[0.000] [INFO] Sound Blaster 16 hazir (0x220, PCM 8-bit mono)
+[0.000] [INFO] USB: xHCI denetleyici hazir (MMIO=0xfebc0000, port=0, bagli=0)
+[0.000] [INFO] NET: RTL8139 hazir (MAC 52:54:00:12:34:56, IP 10.0.2.15)
+[0.000] [INFO] 32-bit FAT baglandi: /C, 131072 sektor, 129024 cluster
+[0.000] [INFO] C: kalici depolama /C konumuna baglandi
+[0.000] [INFO] Goruntu ayarlari diskten yuklendi: 1024x768, olcek 100%
+[0.000] [INFO] IPC: mesaj kuyruklari (32) ve paylasimli bellek (16) hazir (WM queue=0)
+[0.009] [INFO] APIC: Local APIC algilandi (base=0xfee00000, 429496729 tick/ms); guvenli PIT 1000 Hz aktif
+[0.009] [INFO] scheduler: preemptive zamanlayici kaynagi = PIT (1000 Hz)
+[0.010] [INFO] syscall: int 0x80 kapisi (DPL=3) kaydedildi (32 syscall)
+[0.010] [INFO] userspace: TSS, Ring 3 ve int 0x80 hazir (pencere: 0x400000 - 0x4000000)
+[0.011] [INFO] Sistem hazir (init PID=1)
+[0.011] [INFO] init: masaustu dongusu basladi
+[0.011] [INFO] init: ekran boyutu 1024x768
+[0.011] [INFO] recycle_bin: hazir (1 oge)
+[0.011] [INFO] init: ilk masaustu karesi cizildi (pixel 8,8=0xff061a3d)
+[0.011] [INFO] GOROS acilis sesi baslatildi (SB16): 11025 Hz, 18191 ornek
+[4.019] [INFO] DHCP OK: IP=10.0.2.15 GW=10.0.2.2 DNS=10.0.2.3
+[4.127] [INFO] tls: ClientHello gonderildi (example.com:443)
+[4.175] [INFO] tls: ServerHello alindi (suite=0x1303, X25519)
+[4.175] [INFO] tls: el sikisma tamamlandi (example.com:443, suite=0x1303)
+[4.229] [INFO] tls: HTTPS yanit alindi (example.com: 891 byte)
+[4.325] [INFO] tls: ClientHello gonderildi (example.com:443)
+[4.343] [INFO] tls: ServerHello alindi (suite=0x1303, X25519)
+[4.343] [INFO] tls: el sikisma tamamlandi (example.com:443, suite=0x1303)
+[4.367] [INFO] tls: HTTPS yanit alindi (example.com: 2328 byte)
+[9.983] [INFO] tls: ClientHello gonderildi (www.google.com:443)
+[10.031] [INFO] tls: ServerHello alindi (suite=0x1303, X25519)
+[10.031] [INFO] tls: el sikisma tamamlandi (www.google.com:443, suite=0x1303)
+[10.193] [INFO] tls: HTTPS yanit alindi (www.google.com: 224360 byte)
+[10.325] [INFO] tls: ClientHello gonderildi (www.gstatic.com:443)
+[10.373] [INFO] tls: ServerHello alindi (suite=0x1303, X25519)
+[10.373] [INFO] tls: el sikisma tamamlandi (www.gstatic.com:443, suite=0x1303)
+[10.409] [INFO] tls: HTTPS yanit alindi (www.gstatic.com: 9940 byte)
+[10.517] [INFO] tls: ClientHello gonderildi (www.google.com:443)
+[10.553] [INFO] tls: ServerHello alindi (suite=0x1303, X25519)
+[10.553] [INFO] tls: el sikisma tamamlandi (www.google.com:443, suite=0x1303)
+[10.577] [INFO] tls: HTTPS yanit alindi (www.google.com: 920 byte)
+[10.691] [INFO] tls: ClientHello gonderildi (www.google.com:443)
+[10.733] [INFO] tls: ServerHello alindi (suite=0x1303, X25519)
+[10.733] [INFO] tls: el sikisma tamamlandi (www.google.com:443, suite=0x1303)
+[10.805] [INFO] tls: HTTPS yanit alindi (www.google.com: 291 byte)
+[10.913] [INFO] tls: ClientHello gonderildi (www.gstatic.com:443)
+[10.955] [INFO] tls: ServerHello alindi (suite=0x1303, X25519)
+[10.955] [INFO] tls: el sikisma tamamlandi (www.gstatic.com:443, suite=0x1303)
+[11.039] [INFO] tls: HTTPS yanit alindi (www.gstatic.com: 65534 byte)
+[19.535] [INFO] Sistem kapatiliyor...
