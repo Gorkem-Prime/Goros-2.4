@@ -83,12 +83,232 @@ static uint16_t vbe_read(uint16_t index)
     return inw(VBE_DATA_PORT);
 }
 
+/* VMware SVGA II (PCI 15AD:0405) native LFB + FIFO */
+#define VMWARE_SVGA_VENDOR_ID       0x15AD
+#define VMWARE_SVGA_DEVICE_ID       0x0405
+#define VMWARE_SVGA_ID_2            0x90000002U
+#define VMWARE_SVGA_REG_ID          0
+#define VMWARE_SVGA_REG_ENABLE      1
+#define VMWARE_SVGA_REG_WIDTH       2
+#define VMWARE_SVGA_REG_HEIGHT      3
+#define VMWARE_SVGA_REG_MAX_WIDTH   4
+#define VMWARE_SVGA_REG_MAX_HEIGHT  5
+#define VMWARE_SVGA_REG_BPP         7
+#define VMWARE_SVGA_REG_BYTES_LINE  12
+#define VMWARE_SVGA_REG_FB_START    13
+#define VMWARE_SVGA_REG_FB_OFFSET   14
+#define VMWARE_SVGA_REG_VRAM_SIZE   15
+#define VMWARE_SVGA_REG_FB_SIZE     16
+#define VMWARE_SVGA_REG_FIFO_START  18
+#define VMWARE_SVGA_REG_FIFO_SIZE   19
+#define VMWARE_SVGA_REG_CONFIG_DONE 20
+#define VMWARE_SVGA_REG_SYNC        21
+#define VMWARE_SVGA_REG_BUSY        22
+
+#define VMWARE_SVGA_FIFO_MIN        0
+#define VMWARE_SVGA_FIFO_MAX        1
+#define VMWARE_SVGA_FIFO_NEXT_CMD   2
+#define VMWARE_SVGA_FIFO_STOP       3
+#define VMWARE_SVGA_FIFO_NUM_REGS   293
+#define VMWARE_SVGA_CMD_UPDATE      1
+
+static int vmware_svga_active = 0;
+static uint16_t vmware_svga_io_base = 0;
+static uint32_t vmware_svga_fb_addr = 0;
+static volatile uint32_t* vmware_svga_fifo = NULL;
+static uint32_t vmware_svga_fifo_size = 0;
+
+static int vbe_std_active = 0;
+static uint64_t vbe_std_fb_addr = 0;
+static uint64_t vbe_std_aperture_size = 0;
+
+static uint32_t vmware_svga_read(uint16_t io_base, uint32_t reg)
+{
+    outl(io_base + 0, reg);
+    return inl(io_base + 1);
+}
+
+static void vmware_svga_write(uint16_t io_base, uint32_t reg, uint32_t val)
+{
+    outl(io_base + 0, reg);
+    outl(io_base + 1, val);
+}
+
+static void vmware_svga_sync(void)
+{
+    if (!vmware_svga_active || vmware_svga_io_base == 0)
+        return;
+    vmware_svga_write(vmware_svga_io_base, VMWARE_SVGA_REG_SYNC, 1);
+    for (uint32_t i = 0; i < 100000; i++)
+    {
+        if (vmware_svga_read(vmware_svga_io_base, VMWARE_SVGA_REG_BUSY) == 0)
+            break;
+    }
+}
+
+static void vmware_svga_update_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    if (!vmware_svga_active || vmware_svga_fifo == NULL || w == 0 || h == 0)
+        return;
+
+    uint32_t min_off = vmware_svga_fifo[VMWARE_SVGA_FIFO_MIN];
+    uint32_t max_off = vmware_svga_fifo[VMWARE_SVGA_FIFO_MAX];
+    if (max_off <= min_off || (max_off - min_off) < 32U)
+        return;
+
+    uint32_t next_cmd = vmware_svga_fifo[VMWARE_SVGA_FIFO_NEXT_CMD];
+    uint32_t stop_off = vmware_svga_fifo[VMWARE_SVGA_FIFO_STOP];
+    if (next_cmd < min_off || next_cmd >= max_off ||
+        stop_off < min_off || stop_off >= max_off)
+        return;
+
+    uint32_t free_bytes = (next_cmd >= stop_off)
+                              ? (max_off - next_cmd) + (stop_off - min_off)
+                              : (stop_off - next_cmd);
+    if (free_bytes <= 24U)
+    {
+        vmware_svga_sync();
+        next_cmd = vmware_svga_fifo[VMWARE_SVGA_FIFO_NEXT_CMD];
+    }
+
+    /* Tüm komut kelimelerini önce halka tampona yaz, NEXT_CMD'yi tek seferde ilerlet. */
+    uint32_t words[5] = { VMWARE_SVGA_CMD_UPDATE, x, y, w, h };
+    uint32_t cursor = next_cmd;
+    for (uint32_t i = 0; i < 5U; i++)
+    {
+        vmware_svga_fifo[cursor / 4U] = words[i];
+        cursor += 4U;
+        if (cursor >= max_off)
+            cursor = min_off;
+    }
+    __asm__ volatile("sfence" ::: "memory");
+    vmware_svga_fifo[VMWARE_SVGA_FIFO_NEXT_CMD] = cursor;
+    __asm__ volatile("sfence; mfence" ::: "memory");
+}
+
+static int framebuffer_initialize_vmware_svga(const pci_device_t* vga)
+{
+    vmware_svga_active = 0;
+    vmware_svga_fifo = NULL;
+    vmware_svga_fifo_size = 0;
+    vmware_svga_io_base = 0;
+
+    pci_enable_io_space(vga);
+    pci_enable_memory_space(vga);
+    pci_enable_bus_master(vga);
+
+    uint32_t raw_bar0 = pci_read32(vga->bus, vga->slot, vga->function, 0x10);
+    if ((raw_bar0 & 1U) == 0)
+        return GOROS_ERR_UNSUPPORTED;
+
+    uint16_t io_base = (uint16_t)(raw_bar0 & ~0x3U);
+    if (io_base == 0)
+        return GOROS_ERR_UNSUPPORTED;
+
+    /* SVGA_ID_2 el sıkışması (0x90000002) */
+    vmware_svga_write(io_base, VMWARE_SVGA_REG_ID, VMWARE_SVGA_ID_2);
+    uint32_t negotiated_id = vmware_svga_read(io_base, VMWARE_SVGA_REG_ID);
+    if (negotiated_id != VMWARE_SVGA_ID_2)
+        return GOROS_ERR_UNSUPPORTED;
+
+    uint32_t max_w = vmware_svga_read(io_base, VMWARE_SVGA_REG_MAX_WIDTH);
+    uint32_t max_h = vmware_svga_read(io_base, VMWARE_SVGA_REG_MAX_HEIGHT);
+    uint32_t vram_size = vmware_svga_read(io_base, VMWARE_SVGA_REG_VRAM_SIZE);
+    uint32_t fb_addr = vmware_svga_read(io_base, VMWARE_SVGA_REG_FB_START);
+    uint32_t fifo_addr = vmware_svga_read(io_base, VMWARE_SVGA_REG_FIFO_START);
+    uint32_t fifo_size = vmware_svga_read(io_base, VMWARE_SVGA_REG_FIFO_SIZE);
+
+    uint32_t width = 1024;
+    uint32_t height = 768;
+    uint32_t bpp = 32;
+
+    if (max_w > 0 && width > max_w) width = max_w;
+    if (max_h > 0 && height > max_h) height = max_h;
+    /* 3 MiB VRAM sınırına tam dayalı modda taşmayı önle; sığmıyorsa 800x600'e düş. */
+    if (vram_size > 0 && (uint64_t)width * height * 4ULL > (uint64_t)vram_size)
+    {
+        width = 800;
+        height = 600;
+    }
+    if (vram_size > 0 && vram_size <= (3U * 1024U * 1024U) && width == 1024 && height == 768)
+    {
+        width = 800;
+        height = 600;
+    }
+
+    vmware_svga_write(io_base, VMWARE_SVGA_REG_ENABLE, 0);
+    vmware_svga_write(io_base, VMWARE_SVGA_REG_WIDTH, width);
+    vmware_svga_write(io_base, VMWARE_SVGA_REG_HEIGHT, height);
+    vmware_svga_write(io_base, VMWARE_SVGA_REG_BPP, bpp);
+    vmware_svga_write(io_base, VMWARE_SVGA_REG_ENABLE, 1);
+
+    /* FIFO'yu ENABLE=1 sonrasında kur ve CONFIG_DONE=1 yap */
+    if (fifo_addr != 0 && fifo_size > (VMWARE_SVGA_FIFO_NUM_REGS * 4U + 64U))
+    {
+        volatile uint32_t* fifo = (volatile uint32_t*)(uintptr_t)fifo_addr;
+        uint32_t fifo_min = VMWARE_SVGA_FIFO_NUM_REGS * 4U;
+        fifo[VMWARE_SVGA_FIFO_MIN] = fifo_min;
+        fifo[VMWARE_SVGA_FIFO_MAX] = fifo_size;
+        fifo[VMWARE_SVGA_FIFO_NEXT_CMD] = fifo_min;
+        fifo[VMWARE_SVGA_FIFO_STOP] = fifo_min;
+        __asm__ volatile("sfence; mfence" ::: "memory");
+        vmware_svga_fifo = fifo;
+        vmware_svga_fifo_size = fifo_size;
+        vmware_svga_write(io_base, VMWARE_SVGA_REG_CONFIG_DONE, 1);
+    }
+
+    uint32_t fb_offset = vmware_svga_read(io_base, VMWARE_SVGA_REG_FB_OFFSET);
+    uint32_t pitch = vmware_svga_read(io_base, VMWARE_SVGA_REG_BYTES_LINE);
+    uint32_t fb_size = vmware_svga_read(io_base, VMWARE_SVGA_REG_FB_SIZE);
+    uint32_t actual_w = vmware_svga_read(io_base, VMWARE_SVGA_REG_WIDTH);
+    uint32_t actual_h = vmware_svga_read(io_base, VMWARE_SVGA_REG_HEIGHT);
+    uint32_t actual_bpp = vmware_svga_read(io_base, VMWARE_SVGA_REG_BPP);
+
+    if (fb_addr == 0)
+        fb_addr = pci_get_bar(vga, 1) & ~0x0FU;
+
+    uint64_t visible_fb = (uint64_t)fb_addr + (uint64_t)fb_offset;
+    uint64_t required_bytes = (uint64_t)pitch * (uint64_t)actual_h;
+
+    log_info("VMware SVGA II: io=0x%x id=0x%x %ux%u bpp=%u pitch=%u vram=%u fb_size=%u fb=0x%llx fifo=0x%x(%u)",
+             io_base, negotiated_id, actual_w, actual_h, actual_bpp, pitch,
+             vram_size, fb_size, visible_fb, fifo_addr, fifo_size);
+
+    if (fb_addr == 0 || actual_w == 0 || actual_h == 0 ||
+        (actual_bpp != 24 && actual_bpp != 32) ||
+        pitch < actual_w * (actual_bpp / 8U) ||
+        (vram_size > 0 && (uint64_t)fb_offset + required_bytes > (uint64_t)vram_size))
+    {
+        vmware_svga_write(io_base, VMWARE_SVGA_REG_ENABLE, 0);
+        vmware_svga_fifo = NULL;
+        vmware_svga_fifo_size = 0;
+        return GOROS_ERR_UNSUPPORTED;
+    }
+
+    int result = framebuffer_initialize(visible_fb, actual_w, actual_h,
+                                        pitch, actual_bpp);
+    if (result == GOROS_OK)
+    {
+        vmware_svga_io_base = io_base;
+        vmware_svga_fb_addr = fb_addr;
+        vmware_svga_active = 1;
+        /* İlk açılışta ekranın siyah kalmaması için hemen temiz bir koyu arka plan gönder */
+        framebuffer_clear(0x001E293B);
+        framebuffer_flush();
+    }
+    return result;
+}
+
 int framebuffer_initialize_qemu(void)
 {
     pci_device_t vga;
 
     if (!pci_find_class(0x03, 0xFF, 0xFF, &vga))
         return GOROS_ERR_NOT_FOUND;
+
+    /* VMware SVGA II (BAR0 = I/O port, BAR1 = framebuffer). BAR0'a 0xFFFFFFFF yazma! */
+    if (vga.vendor_id == VMWARE_SVGA_VENDOR_ID && vga.device_id == VMWARE_SVGA_DEVICE_ID)
+        return framebuffer_initialize_vmware_svga(&vga);
 
     /* Mevcut BIOS BAR0 adresini koru (VirtualBox: 0xE0000000); bossa QEMU varsayilanini ata. */
     uint8_t bar_offset = 0x10;
@@ -139,8 +359,13 @@ int framebuffer_initialize_qemu(void)
     int result = framebuffer_initialize(address, width, height,
                                         width * (bpp / 8), bpp);
     if (result == GOROS_OK)
+    {
+        vbe_std_active = 1;
+        vbe_std_fb_addr = address;
+        vbe_std_aperture_size = aperture_size;
         log_info("QEMU VGA framebuffer etkin: %ux%u, pitch=%u, bpp=%u",
                  width, height, width * (bpp / 8), bpp);
+    }
 
     return result;
 }
@@ -282,6 +507,31 @@ static int fw_cfg_dma_write(uint16_t selector, uint64_t source, uint32_t length)
     return GOROS_ERR_TIMEOUT;
 }
 
+static int framebuffer_try_vbe_handoff(void)
+{
+    typedef struct GOROS_PACKED
+    {
+        uint32_t magic;
+        uint32_t address;
+        uint32_t width;
+        uint32_t height;
+        uint32_t pitch;
+        uint32_t bpp;
+    } goros_vbe_handoff_t;
+
+    const goros_vbe_handoff_t* vbe = (const goros_vbe_handoff_t*)(uintptr_t)0x8000U;
+    if (vbe->magic == 0x32454256U && vbe->address != 0 &&
+        vbe->width >= 640 && vbe->height >= 480 &&
+        (vbe->bpp == 32 || vbe->bpp == 24) && vbe->pitch >= vbe->width * (vbe->bpp / 8U))
+    {
+        log_info("VBE framebuffer bulundu (VMware/BIOS): %ux%u %u bpp @ 0x%x",
+                 vbe->width, vbe->height, vbe->bpp, vbe->address);
+        return framebuffer_initialize((uint64_t)vbe->address, vbe->width, vbe->height,
+                                      vbe->pitch, (uint8_t)vbe->bpp);
+    }
+    return GOROS_ERR_NOT_FOUND;
+}
+
 int framebuffer_initialize_ramfb(void)
 {
     char signature[4];
@@ -289,20 +539,22 @@ int framebuffer_initialize_ramfb(void)
     log_info("FW_CFG imza: %.4s", signature);
 
     if (memcmp(signature, "QEMU", 4) != 0)
-        return GOROS_ERR_NOT_FOUND;
+        return framebuffer_try_vbe_handoff();
 
     uint8_t id[4];
     fw_cfg_read(FW_CFG_ID, id, sizeof(id));
     log_info("FW_CFG ID: %02x %02x %02x %02x", id[0], id[1], id[2], id[3]);
 
     if ((id[0] & 0x02) == 0)
-        return GOROS_ERR_UNSUPPORTED;
+        return framebuffer_try_vbe_handoff();
 
     uint16_t selector = 0;
 
     if (fw_cfg_find_file("etc/ramfb", &selector) != GOROS_OK)
     {
-        log_info("FW_CFG: etc/ramfb bulunamadi");
+        if (framebuffer_try_vbe_handoff() == GOROS_OK)
+            return GOROS_OK;
+        log_info("FW_CFG: etc/ramfb bulunamadi ve VBE handoff yok");
         return GOROS_ERR_NOT_FOUND;
     }
 
@@ -348,10 +600,121 @@ int framebuffer_initialize_ramfb(void)
                                   RAMFB_STRIDE_FOR(ramfb_current_width), 32);
 }
 
+const char* framebuffer_get_backend_name(void)
+{
+    if (vmware_svga_active) return "VMware SVGA II";
+    if (ramfb_available)    return "QEMU ramfb";
+    if (vbe_std_active)     return "VBE / Bochs";
+    if (fb_info.ready)      return "BIOS VBE";
+    return "None";
+}
+
+int framebuffer_can_set_mode(uint32_t width, uint32_t height)
+{
+    if (width < 640 || height < 480 ||
+        width > FB_BACKBUFFER_MAX_WIDTH || height > FB_BACKBUFFER_MAX_HEIGHT)
+        return 0;
+
+    if (vmware_svga_active && vmware_svga_io_base != 0)
+    {
+        uint32_t max_w = vmware_svga_read(vmware_svga_io_base, VMWARE_SVGA_REG_MAX_WIDTH);
+        uint32_t max_h = vmware_svga_read(vmware_svga_io_base, VMWARE_SVGA_REG_MAX_HEIGHT);
+        uint32_t vram_size = vmware_svga_read(vmware_svga_io_base, VMWARE_SVGA_REG_VRAM_SIZE);
+        if (max_w > 0 && width > max_w) return 0;
+        if (max_h > 0 && height > max_h) return 0;
+        if (vram_size > 0 && (uint64_t)width * height * 4ULL > (uint64_t)vram_size) return 0;
+        /* VMware 26.5'te 3 MiB VRAM sinirina tam dayali modlari guvenli tarafta engelle */
+        if (vram_size > 0 && vram_size <= (3U * 1024U * 1024U) &&
+            (uint64_t)width * height * 4ULL >= (uint64_t)vram_size)
+            return 0;
+        return 1;
+    }
+
+    if (ramfb_available)
+        return 1;
+
+    if (vbe_std_active && vbe_std_fb_addr != 0)
+        return ((uint64_t)width * height * 4ULL <= vbe_std_aperture_size) ? 1 : 0;
+
+    return 0;
+}
+
 int framebuffer_set_mode(uint32_t width, uint32_t height)
 {
-    if (!ramfb_available || width < 640 || height < 480 ||
-        width > RAMFB_MAX_WIDTH || height > RAMFB_MAX_HEIGHT)
+    if (!framebuffer_can_set_mode(width, height))
+        return GOROS_ERR_UNSUPPORTED;
+
+    if (vmware_svga_active && vmware_svga_io_base != 0)
+    {
+        uint16_t io = vmware_svga_io_base;
+        uint32_t vram_size = vmware_svga_read(io, VMWARE_SVGA_REG_VRAM_SIZE);
+
+        vmware_svga_write(io, VMWARE_SVGA_REG_SYNC, 1);
+        for (uint32_t i = 0; i < 100000; i++)
+        {
+            if (vmware_svga_read(io, VMWARE_SVGA_REG_BUSY) == 0)
+                break;
+        }
+
+        vmware_svga_write(io, VMWARE_SVGA_REG_ENABLE, 0);
+        vmware_svga_write(io, VMWARE_SVGA_REG_WIDTH, width);
+        vmware_svga_write(io, VMWARE_SVGA_REG_HEIGHT, height);
+        vmware_svga_write(io, VMWARE_SVGA_REG_BPP, 32);
+        if (vmware_svga_fifo != NULL)
+            vmware_svga_write(io, VMWARE_SVGA_REG_CONFIG_DONE, 1);
+        vmware_svga_write(io, VMWARE_SVGA_REG_ENABLE, 1);
+
+        uint32_t fb_offset = vmware_svga_read(io, VMWARE_SVGA_REG_FB_OFFSET);
+        uint32_t pitch = vmware_svga_read(io, VMWARE_SVGA_REG_BYTES_LINE);
+        uint32_t actual_w = vmware_svga_read(io, VMWARE_SVGA_REG_WIDTH);
+        uint32_t actual_h = vmware_svga_read(io, VMWARE_SVGA_REG_HEIGHT);
+        uint32_t actual_bpp = vmware_svga_read(io, VMWARE_SVGA_REG_BPP);
+        uint32_t fb_addr = vmware_svga_fb_addr ? vmware_svga_fb_addr
+                                               : vmware_svga_read(io, VMWARE_SVGA_REG_FB_START);
+        uint64_t visible_fb = (uint64_t)fb_addr + (uint64_t)fb_offset;
+        uint64_t req = (uint64_t)pitch * (uint64_t)actual_h;
+
+        if (fb_addr == 0 || actual_w == 0 || actual_h == 0 ||
+            (actual_bpp != 24 && actual_bpp != 32) ||
+            (vram_size > 0 && (uint64_t)fb_offset + req > (uint64_t)vram_size))
+            return GOROS_ERR_UNSUPPORTED;
+
+        int result = framebuffer_initialize(visible_fb, actual_w, actual_h, pitch, actual_bpp);
+        if (result == GOROS_OK)
+        {
+            vmware_svga_active = 1;
+            framebuffer_flush();
+            log_info("VMware SVGA cozunurlugu degisti: %ux%u", actual_w, actual_h);
+        }
+        return result;
+    }
+
+    if (vbe_std_active && vbe_std_fb_addr != 0)
+    {
+        vbe_write(VBE_INDEX_ENABLE, 0);
+        vbe_write(VBE_INDEX_XRES, (uint16_t)width);
+        vbe_write(VBE_INDEX_YRES, (uint16_t)height);
+        vbe_write(VBE_INDEX_BPP, 32);
+        vbe_write(VBE_INDEX_VIRT_WIDTH, (uint16_t)width);
+        vbe_write(VBE_INDEX_VIRT_HEIGHT, (uint16_t)height);
+        vbe_write(VBE_INDEX_X_OFFSET, 0);
+        vbe_write(VBE_INDEX_ENABLE, VBE_ENABLED | VBE_LFB_ENABLED);
+
+        uint16_t actual_w = vbe_read(VBE_INDEX_XRES);
+        uint16_t actual_h = vbe_read(VBE_INDEX_YRES);
+        if (actual_w != width || actual_h != height)
+            return GOROS_ERR_UNSUPPORTED;
+
+        int result = framebuffer_initialize(vbe_std_fb_addr, width, height, width * 4U, 32);
+        if (result == GOROS_OK)
+        {
+            framebuffer_flush();
+            log_info("VBE cozunurlugu degisti: %ux%u", width, height);
+        }
+        return result;
+    }
+
+    if (!ramfb_available)
         return GOROS_ERR_UNSUPPORTED;
 
     uint64_t surface_address = (uint64_t)(uintptr_t)&ramfb_surface[0];
@@ -505,12 +868,26 @@ void framebuffer_flush(void)
 {
     if (fb_backbuffer_enabled)
     {
-        uint64_t bytes = (uint64_t)fb_info.width * fb_info.height * sizeof(uint32_t);
-        memcpy((void*)(uintptr_t)fb_info.address, fb_backbuffer, (size_t)bytes);
+        size_t pixels = (size_t)fb_info.width * fb_info.height;
+        if (vmware_svga_active)
+        {
+            volatile uint32_t* dst = (volatile uint32_t*)(uintptr_t)fb_info.address;
+            for (size_t i = 0; i < pixels; i++)
+                dst[i] = fb_backbuffer[i];
+        }
+        else
+        {
+            memcpy((void*)(uintptr_t)fb_info.address, fb_backbuffer, pixels * sizeof(uint32_t));
+        }
     }
 
-    /* Kare kopyasi tamamlanmadan RAMFB aygiti guncel sayfayi taramasin. */
+    /* Kare kopyasi tamamlanmadan RAMFB/SVGA aygiti guncel sayfayi taramasin. */
     __asm__ volatile("sfence; mfence" ::: "memory");
+    if (vmware_svga_active)
+    {
+        vmware_svga_update_rect(0, 0, fb_info.width, fb_info.height);
+        vmware_svga_sync();
+    }
 }
 
 void framebuffer_flush_rect(int32_t x, int32_t y, uint32_t width, uint32_t height)
@@ -530,7 +907,15 @@ void framebuffer_flush_rect(int32_t x, int32_t y, uint32_t width, uint32_t heigh
         for (uint32_t row = 0; row < height; row++)
         {
             size_t offset = (size_t)(y + (int32_t)row) * fb_info.width + (uint32_t)x;
-            memcpy((void*)(uintptr_t)&dst[offset], &fb_backbuffer[offset], (size_t)width * sizeof(uint32_t));
+            if (vmware_svga_active)
+            {
+                for (uint32_t col = 0; col < width; col++)
+                    dst[offset + col] = fb_backbuffer[offset + col];
+            }
+            else
+            {
+                memcpy((void*)(uintptr_t)&dst[offset], &fb_backbuffer[offset], (size_t)width * sizeof(uint32_t));
+            }
         }
     }
     else
@@ -540,6 +925,11 @@ void framebuffer_flush_rect(int32_t x, int32_t y, uint32_t width, uint32_t heigh
         return;
     }
     __asm__ volatile("sfence; mfence" ::: "memory");
+    if (vmware_svga_active)
+    {
+        vmware_svga_update_rect((uint32_t)x, (uint32_t)y, width, height);
+        vmware_svga_sync();
+    }
 }
 
 void framebuffer_capture_background(void)

@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "net.h"
+#include "wifi.h"
 
 /* GOROS Ag Cekirdek Katmani */
 
@@ -18,6 +19,9 @@ int net_initialize(void)
 
     tcpip_initialize();
 
+    /* Wi-Fi yonga setlerini tara (RTL8180/8185, Intel iwlwifi, RT2800USB, RTL8852BE) */
+    (void)wifi_initialize();
+
     int found = 0;
     if (rtl8139_initialize() == GOROS_OK)
         found = 1;
@@ -28,10 +32,12 @@ int net_initialize(void)
     {
         lwip_goros_init();
         net_initialized = 1;
-        log_info("NET: %s hazir (MAC %02x:%02x:%02x:%02x:%02x:%02x, IP 10.0.2.15)",
+        log_info("NET: %s hazir (MAC %02x:%02x:%02x:%02x:%02x:%02x, IP %u.%u.%u.%u)",
                  net_dev.name,
                  net_dev.mac[0], net_dev.mac[1], net_dev.mac[2],
-                 net_dev.mac[3], net_dev.mac[4], net_dev.mac[5]);
+                 net_dev.mac[3], net_dev.mac[4], net_dev.mac[5],
+                 net_dev.ip & 0xFFU, (net_dev.ip >> 8) & 0xFFU,
+                 (net_dev.ip >> 16) & 0xFFU, (net_dev.ip >> 24) & 0xFFU);
         return GOROS_OK;
     }
 
@@ -83,10 +89,17 @@ const net_device_t* net_get_device(void)
     return &net_dev;
 }
 
+static volatile int net_polling = 0;
+
 void net_poll(void)
 {
+    if (net_polling)
+        return;
+    net_polling = 1;
     if (net_dev.present && net_dev.poll != NULL)
         net_dev.poll();
+    wifi_poll();
+    net_polling = 0;
 }
 
 int net_send_ethernet(const uint8_t dst_mac[NET_MAC_LEN], uint16_t ethertype,
@@ -98,7 +111,7 @@ int net_send_ethernet(const uint8_t dst_mac[NET_MAC_LEN], uint16_t ethertype,
     if (payload_len > NET_MTU)
         return GOROS_ERR_INVALID;
 
-    uint8_t frame[NET_FRAME_MAX];
+    static uint8_t frame[NET_FRAME_MAX];
     eth_header_t* eth = (eth_header_t*)frame;
     memcpy(eth->dst, dst_mac, NET_MAC_LEN);
     memcpy(eth->src, net_dev.mac, NET_MAC_LEN);

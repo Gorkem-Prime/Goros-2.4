@@ -523,11 +523,23 @@ static void cp_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t buttons
                 int32_t sy = by + 170;
                 uint8_t vol = audio_get_volume();
                 if (widgets_point_in_rect(x, y, 22, sy, 80, 28))
-                    audio_set_volume(vol >= 10 ? (uint8_t)(vol - 10) : 0);
+                {
+                    uint8_t nv = vol >= 10 ? (uint8_t)(vol - 10) : 0;
+                    audio_set_volume(nv);
+                    if (nv > 0) audio_play_notification();
+                }
                 else if (widgets_point_in_rect(x, y, 112, sy, 80, 28))
-                    audio_set_volume(vol <= 90 ? (uint8_t)(vol + 10) : 100);
+                {
+                    uint8_t nv = vol <= 90 ? (uint8_t)(vol + 10) : 100;
+                    audio_set_volume(nv);
+                    if (nv > 0) audio_play_notification();
+                }
                 else if (widgets_point_in_rect(x, y, 202, sy, 100, 28))
-                    audio_set_volume(vol == 0 ? 75 : 0);
+                {
+                    uint8_t nv = (vol == 0) ? 75 : 0;
+                    audio_set_volume(nv);
+                    if (nv > 0) audio_play_notification();
+                }
                 break;
             }
             case CP_PAGE_POWER:

@@ -52,9 +52,150 @@ static int set_dirty = 0;
 
 typedef struct
 {
+    uint32_t width;
+    uint32_t height;
+    const char* label;
+} set_res_mode_t;
+
+#define SET_RES_COUNT 10
+static const set_res_mode_t set_res_modes[SET_RES_COUNT] =
+{
+    {  640,  480, "640x480  (4:3)"      },
+    {  800,  600, "800x600  (4:3)"      },
+    { 1024,  768, "1024x768 (4:3)"      },
+    { 1280,  720, "1280x720 (16:9 HD)"  },
+    { 1280,  800, "1280x800 (16:10)"    },
+    { 1366,  768, "1366x768 (16:9)"     },
+    { 1440,  900, "1440x900 (16:10)"    },
+    { 1600,  900, "1600x900 (16:9)"     },
+    { 1680, 1050, "1680x1050 (16:10)"   },
+    { 1920, 1080, "1920x1080 (16:9 FHD)"}
+};
+
+static const uint32_t set_scales[3] = { 100, 125, 150 };
+
+static int set_disp_init = 0;
+static int set_disp_selected_res = 2; /* 1024x768 default */
+static uint32_t set_disp_selected_scale = 100;
+static char set_disp_status[96] = { 0 };
+
+typedef struct
+{
     int page; /* varsayilan: 3 = Kisisellestirme > Arka Plan */
     char search[40];
 } set_state_t;
+
+static void set_sync_display_state(void)
+{
+    const framebuffer_info_t* fb = framebuffer_get_info();
+    set_disp_selected_scale = graphics_get_scale();
+    set_disp_selected_res = 2;
+    if (fb->ready)
+    {
+        for (int i = 0; i < SET_RES_COUNT; i++)
+        {
+            if (set_res_modes[i].width == fb->width &&
+                set_res_modes[i].height == fb->height)
+            {
+                set_disp_selected_res = i;
+                break;
+            }
+        }
+    }
+    set_disp_init = 1;
+}
+
+static void settings_clamp_windows(void)
+{
+    int32_t sw = (int32_t)graphics_width();
+    int32_t sh = (int32_t)graphics_height();
+    if (sw <= 0 || sh <= 0) return;
+
+    for (uint32_t i = 0; i < GUI_MAX_WINDOWS; i++)
+    {
+        gui_window_t* win = window_get_by_index(i);
+        if (win == NULL) continue;
+        if (win->maximized)
+        {
+            win->x = 0;
+            win->y = 0;
+            win->width = (uint32_t)sw;
+            win->height = (sh > GUI_TASKBAR_HEIGHT) ? (uint32_t)(sh - GUI_TASKBAR_HEIGHT) : (uint32_t)sh;
+            continue;
+        }
+        if (win->x < 0) win->x = 0;
+        if (win->y < 0) win->y = 0;
+        if (win->x + (int32_t)win->width > sw)
+        {
+            win->x = sw - (int32_t)win->width;
+            if (win->x < 0)
+            {
+                win->x = 0;
+                win->width = (uint32_t)sw;
+            }
+        }
+        int32_t max_h = (sh > GUI_TASKBAR_HEIGHT) ? (sh - GUI_TASKBAR_HEIGHT) : sh;
+        if (win->y + (int32_t)win->height > max_h)
+        {
+            win->y = max_h - (int32_t)win->height;
+            if (win->y < 0)
+            {
+                win->y = 0;
+                win->height = (uint32_t)max_h;
+            }
+        }
+    }
+}
+
+static void settings_apply_display(void)
+{
+    uint32_t target_w = set_res_modes[set_disp_selected_res].width;
+    uint32_t target_h = set_res_modes[set_disp_selected_res].height;
+    uint32_t target_scale = set_disp_selected_scale;
+    const framebuffer_info_t* fb = framebuffer_get_info();
+
+    int mode_changed = (!fb->ready || fb->width != target_w || fb->height != target_h);
+    if (mode_changed)
+    {
+        if (!framebuffer_can_set_mode(target_w, target_h))
+        {
+            snprintf(set_disp_status, sizeof(set_disp_status),
+                     "Unavailable: %ux%u (increase VM VRAM / maxWidth)", target_w, target_h);
+            compositor_invalidate();
+            return;
+        }
+        if (framebuffer_set_mode(target_w, target_h) != GOROS_OK)
+        {
+            snprintf(set_disp_status, sizeof(set_disp_status),
+                     "Failed to switch to %ux%u on %s", target_w, target_h,
+                     framebuffer_get_backend_name());
+            compositor_invalidate();
+            return;
+        }
+    }
+
+    graphics_set_scale(target_scale);
+    fb = framebuffer_get_info();
+    if (fb->ready)
+        mouse_set_bounds(fb->width, fb->height);
+
+    framebuffer_invalidate_background();
+    settings_clamp_windows();
+
+    char v[16];
+    snprintf(v, sizeof(v), "%u", fb->width);
+    config_set("display.width", v);
+    snprintf(v, sizeof(v), "%u", fb->height);
+    config_set("display.height", v);
+    snprintf(v, sizeof(v), "%u", target_scale);
+    config_set("display.scale", v);
+    config_save_persisted();
+
+    snprintf(set_disp_status, sizeof(set_disp_status),
+             "Applied: %ux%u  (%u%% scale)", fb->width, fb->height, target_scale);
+    audio_play_notification();
+    compositor_invalidate();
+}
 
 static void set_clear_pending_px(void)
 {
@@ -352,30 +493,113 @@ static void set_draw_personalize_page(int32_t cx, int32_t cy, uint32_t cw)
     graphics_draw_string(bax + 36, cy + 10, "Apply", 0xFFFFFFFFU, 0, 1);
 }
 
+static void set_draw_system_page(int32_t cx, int32_t cy, uint32_t cw)
+{
+    if (!set_disp_init) set_sync_display_state();
+    const framebuffer_info_t* fb = framebuffer_get_info();
+
+    graphics_draw_string(cx, cy, "System  >  Display", SET_TEXT, 0, 2);
+    cy += 28;
+
+    /* Card 1: Display Resolution Grid + UI Scale */
+    uint32_t card1_h = 224;
+    set_draw_card(cx, cy, cw, card1_h);
+
+    char info[120];
+    snprintf(info, sizeof(info), "Active: %ux%u  |  %s  |  Scale: %u%%",
+             fb->width, fb->height, framebuffer_get_backend_name(), graphics_get_scale());
+    graphics_draw_string(cx + 16, cy + 12, info, SET_DIM, 0, 1);
+
+    uint32_t gap_x = 10;
+    uint32_t tile_w = (cw > 42U) ? ((cw - 32U - gap_x) / 2U) : 160U;
+    uint32_t tile_h = 26;
+    uint32_t gap_y = 6;
+
+    for (int i = 0; i < SET_RES_COUNT; i++)
+    {
+        int col = i & 1;
+        int row = i >> 1;
+        int32_t tx = cx + 16 + (int32_t)(col * (tile_w + gap_x));
+        int32_t ty = cy + 30 + (int32_t)(row * (tile_h + gap_y));
+
+        uint32_t mw = set_res_modes[i].width;
+        uint32_t mh = set_res_modes[i].height;
+        int is_active = (fb->ready && fb->width == mw && fb->height == mh);
+        int is_selected = (set_disp_selected_res == i);
+        int is_supported = framebuffer_can_set_mode(mw, mh) || is_active;
+
+        uint32_t bg = is_selected ? 0xFF3A2F4BU : (is_supported ? SET_BTN_BG : 0xFF23201EU);
+        uint32_t bdr = is_selected ? SET_ACCENT : (is_active ? 0xFF7B9FE8U : 0xFF423D39U);
+        uint32_t fg = is_supported ? SET_TEXT : 0xFF6B6560U;
+
+        graphics_fill_rect(tx, ty, tile_w, tile_h, bg);
+        graphics_draw_rect(tx, ty, tile_w, tile_h, bdr);
+        if (is_selected)
+            graphics_draw_rect(tx + 1, ty + 1, tile_w - 2, tile_h - 2, SET_ACCENT);
+
+        graphics_draw_string(tx + 10, ty + 9, set_res_modes[i].label, fg, 0, 1);
+
+        if (is_active)
+            graphics_draw_string(tx + (int32_t)tile_w - 46, ty + 9, "ACTIVE", 0xFF7EE0A6U, 0, 1);
+        else if (!is_supported)
+            graphics_draw_string(tx + (int32_t)tile_w - 42, ty + 9, "VRAM", 0xFF8C6258U, 0, 1);
+    }
+
+    /* Scale selector + Apply Display button */
+    int32_t sy = cy + 190;
+    graphics_draw_string(cx + 16, sy + 8, "UI Scale:", SET_DIM, 0, 1);
+    for (int i = 0; i < 3; i++)
+    {
+        int32_t bx = cx + 82 + i * 62;
+        int sel = (set_disp_selected_scale == set_scales[i]);
+        char sbuf[12];
+        snprintf(sbuf, sizeof(sbuf), "%u%%", set_scales[i]);
+        graphics_fill_rect(bx, sy, 54, 24, sel ? 0xFF4A3C63U : SET_BTN_BG);
+        graphics_draw_rect(bx, sy, 54, 24, sel ? SET_ACCENT : 0xFF4A4540U);
+        graphics_draw_string(bx + 12, sy + 8, sbuf, sel ? 0xFFFFFFFFU : SET_TEXT, 0, 1);
+    }
+
+    int32_t abx = cx + (int32_t)cw - 144;
+    graphics_fill_rect(abx, sy - 2, 128, 28, 0xFF7B4CCCU);
+    graphics_draw_rect(abx, sy - 2, 128, 28, SET_ACCENT);
+    graphics_draw_string(abx + 20, sy + 8, "Apply Display", 0xFFFFFFFFU, 0, 1);
+
+    cy += (int32_t)card1_h + 6;
+    if (set_disp_status[0] != '\0')
+        graphics_draw_string(cx + 4, cy, set_disp_status, SET_ACCENT, 0, 1);
+    cy += 16;
+
+    /* Card 2: System info & Power */
+    set_draw_card(cx, cy, cw, 92);
+    char buf[96];
+    snprintf(buf, sizeof(buf), "GOROS 2.4 x86_64  |  RAM: %llu MB",
+             (unsigned long long)((pmm_get_total_pages() * 4096ULL) / (1024ULL * 1024ULL)));
+    graphics_draw_string(cx + 16, cy + 12, buf, SET_TEXT, 0, 1);
+    graphics_draw_string(cx + 16, cy + 30, "Audio: SB16 / ES1371 / AC'97  |  Storage: ATA FAT (/C)", SET_DIM, 0, 1);
+    widgets_draw_button(cx + 16, cy + 54, 140, 26, "Restart", WIDGET_STATE_NORMAL);
+    widgets_draw_button(cx + 168, cy + 54, 120, 26, "Shut Down", WIDGET_STATE_NORMAL);
+}
+
 static void set_draw_other_page(int32_t cx, int32_t cy, uint32_t cw, int page)
 {
+    if (page == 1)
+    {
+        set_draw_system_page(cx, cy, cw);
+        return;
+    }
+
     graphics_draw_string(cx, cy, set_nav_labels[page], SET_TEXT, 0, 2);
     cy += 34;
     set_draw_card(cx, cy, cw, 110);
-    if (page == 1) /* Sistem */
-    {
-        char buf[96];
-        snprintf(buf, sizeof(buf), "GOROS 2.4 x86_64  |  RAM: %llu MB",
-                 (unsigned long long)((pmm_get_total_pages() * 4096ULL) / (1024ULL * 1024ULL)));
-        graphics_draw_string(cx + 16, cy + 18, buf, SET_TEXT, 0, 1);
-        graphics_draw_string(cx + 16, cy + 40, "Audio: Sound Blaster 16 / AC'97  |  Storage: ATA FAT (/C)", SET_DIM, 0, 1);
-        widgets_draw_button(cx + 16, cy + 68, 140, 28, "Restart", WIDGET_STATE_NORMAL);
-        widgets_draw_button(cx + 168, cy + 68, 120, 28, "Shut Down", WIDGET_STATE_NORMAL);
-    }
-    else if (page == 2) /* Ag */
+    if (page == 2) /* Ag */
     {
         graphics_draw_string(cx + 16, cy + 20, "Ethernet Connection (RTL8139 / E1000)", SET_TEXT, 0, 1);
         graphics_draw_string(cx + 16, cy + 44, "Status: Managed from system tray", SET_DIM, 0, 1);
     }
     else
     {
-        graphics_draw_string(cx + 16, cy + 22, "This category is ready. Open Personalization", SET_TEXT, 0, 1);
-        graphics_draw_string(cx + 16, cy + 44, "to choose a desktop background and click Apply.", SET_DIM, 0, 1);
+        graphics_draw_string(cx + 16, cy + 22, "Open System to change screen resolution (up to 1920x1080),", SET_TEXT, 0, 1);
+        graphics_draw_string(cx + 16, cy + 44, "or Personalization to customize your desktop wallpaper.", SET_DIM, 0, 1);
     }
 }
 
@@ -539,9 +763,60 @@ static void settings_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t b
     }
     else if (st->page == 1)
     {
-        if (widgets_point_in_rect(x, y, cx + 16, cy + 34 + 68, 140, 28))
+        if (!set_disp_init) set_sync_display_state();
+        int32_t card1_y = cy + 28;
+        uint32_t card1_h = 224;
+        uint32_t gap_x = 10;
+        uint32_t tile_w = (cw > 42U) ? ((cw - 32U - gap_x) / 2U) : 160U;
+        uint32_t tile_h = 26;
+        uint32_t gap_y = 6;
+
+        /* 10 resolution tiles */
+        for (int i = 0; i < SET_RES_COUNT; i++)
+        {
+            int col = i & 1;
+            int row = i >> 1;
+            int32_t tx = cx + 16 + (int32_t)(col * (tile_w + gap_x));
+            int32_t ty = card1_y + 30 + (int32_t)(row * (tile_h + gap_y));
+            if (widgets_point_in_rect(x, y, tx, ty, tile_w, tile_h))
+            {
+                set_disp_selected_res = i;
+                snprintf(set_disp_status, sizeof(set_disp_status),
+                         "Selected %ux%u - click Apply Display",
+                         set_res_modes[i].width, set_res_modes[i].height);
+                compositor_invalidate();
+                return;
+            }
+        }
+
+        /* UI Scale buttons */
+        int32_t sy = card1_y + 190;
+        for (int i = 0; i < 3; i++)
+        {
+            int32_t bx = cx + 82 + i * 62;
+            if (widgets_point_in_rect(x, y, bx, sy, 54, 24))
+            {
+                set_disp_selected_scale = set_scales[i];
+                snprintf(set_disp_status, sizeof(set_disp_status),
+                         "Scale %u%% selected - click Apply Display", set_scales[i]);
+                compositor_invalidate();
+                return;
+            }
+        }
+
+        /* Apply Display button */
+        int32_t abx = cx + (int32_t)cw - 144;
+        if (widgets_point_in_rect(x, y, abx, sy - 2, 128, 28))
+        {
+            settings_apply_display();
+            return;
+        }
+
+        /* Card 2: Restart / Shut Down */
+        int32_t card2_y = card1_y + (int32_t)card1_h + 22;
+        if (widgets_point_in_rect(x, y, cx + 16, card2_y + 54, 140, 26))
             power_reboot();
-        else if (widgets_point_in_rect(x, y, cx + 168, cy + 34 + 68, 120, 28))
+        else if (widgets_point_in_rect(x, y, cx + 168, card2_y + 54, 120, 26))
             power_shutdown();
     }
 }
@@ -556,8 +831,9 @@ gui_window_t* settings_open(void)
 {
     set_state_t* st = (set_state_t*)kcalloc(1, sizeof(*st));
     if (st == NULL) return NULL;
-    st->page = 3; /* Kisisellestirme > Arka Plan */
+    st->page = 1; /* System > Display */
     set_sync_pending_from_desktop();
+    set_sync_display_state();
 
     gui_window_t* window = window_create("Settings", 100, 60, 780, 490, settings_draw);
     if (window == NULL)

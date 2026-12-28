@@ -34,7 +34,7 @@ static void clr_out_append(const char* s)
     if (s == NULL) return;
     while (*s != '\0')
     {
-        graphics_console_putc(*s);
+        win32_stdout_emit_char(*s);
         if (clr_last_output_len + 1 < CLR_OUTPUT_MAX)
             clr_last_output[clr_last_output_len++] = *s;
         s++;

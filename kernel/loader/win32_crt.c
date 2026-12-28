@@ -51,10 +51,10 @@ typedef void (MSABI *crt_init_fn_t)(void);
 static int   crt_argc = 1;
 static char  crt_cmdline_a_copy[512];
 static WCHAR crt_cmdline_w_copy[512];
-static PSTR  crt_argv_a[8];
+static PSTR  crt_argv_a[16];
 static PSTR* crt_aargv_ptr = crt_argv_a;
 static PSTR  crt_acmdln_ptr = w32_cmdline_a;
-static PWSTR crt_argv[8];
+static PWSTR crt_argv[16];
 static PWSTR* crt_wargv_ptr = crt_argv;
 static char  crt_env_a_store[4][128] = {
     "LOCALAPPDATA=C:\\Users\\GOROS\\AppData\\Local",
@@ -122,13 +122,23 @@ static void crt_parse_cmdline(void)
     crt_argv[0] = crt_cmdline_w_copy;
     crt_argc = 0;
 
-    for (int i = 0; crt_argc < 7 && crt_cmdline_a_copy[i] != '\0';)
+    for (int i = 0; crt_argc < 15 && crt_cmdline_a_copy[i] != '\0';)
     {
         while (crt_cmdline_a_copy[i] == ' ' || crt_cmdline_a_copy[i] == '\t') i++;
         if (crt_cmdline_a_copy[i] == '\0') break;
-        crt_argv_a[crt_argc++] = &crt_cmdline_a_copy[i];
-        while (crt_cmdline_a_copy[i] != '\0' && crt_cmdline_a_copy[i] != ' ' && crt_cmdline_a_copy[i] != '\t') i++;
-        if (crt_cmdline_a_copy[i] != '\0') crt_cmdline_a_copy[i++] = '\0';
+        if (crt_cmdline_a_copy[i] == '"')
+        {
+            i++;
+            crt_argv_a[crt_argc++] = &crt_cmdline_a_copy[i];
+            while (crt_cmdline_a_copy[i] != '\0' && crt_cmdline_a_copy[i] != '"') i++;
+            if (crt_cmdline_a_copy[i] != '\0') crt_cmdline_a_copy[i++] = '\0';
+        }
+        else
+        {
+            crt_argv_a[crt_argc++] = &crt_cmdline_a_copy[i];
+            while (crt_cmdline_a_copy[i] != '\0' && crt_cmdline_a_copy[i] != ' ' && crt_cmdline_a_copy[i] != '\t') i++;
+            if (crt_cmdline_a_copy[i] != '\0') crt_cmdline_a_copy[i++] = '\0';
+        }
     }
     if (crt_argc == 0)
     {
@@ -138,13 +148,23 @@ static void crt_parse_cmdline(void)
     crt_argv_a[crt_argc] = NULL;
 
     int wargc = 0;
-    for (int i = 0; wargc < 7 && crt_cmdline_w_copy[i] != 0;)
+    for (int i = 0; wargc < 15 && crt_cmdline_w_copy[i] != 0;)
     {
         while (crt_cmdline_w_copy[i] == L' ' || crt_cmdline_w_copy[i] == L'\t') i++;
         if (crt_cmdline_w_copy[i] == 0) break;
-        crt_argv[wargc++] = &crt_cmdline_w_copy[i];
-        while (crt_cmdline_w_copy[i] != 0 && crt_cmdline_w_copy[i] != L' ' && crt_cmdline_w_copy[i] != L'\t') i++;
-        if (crt_cmdline_w_copy[i] != 0) crt_cmdline_w_copy[i++] = 0;
+        if (crt_cmdline_w_copy[i] == L'"')
+        {
+            i++;
+            crt_argv[wargc++] = &crt_cmdline_w_copy[i];
+            while (crt_cmdline_w_copy[i] != 0 && crt_cmdline_w_copy[i] != L'"') i++;
+            if (crt_cmdline_w_copy[i] != 0) crt_cmdline_w_copy[i++] = 0;
+        }
+        else
+        {
+            crt_argv[wargc++] = &crt_cmdline_w_copy[i];
+            while (crt_cmdline_w_copy[i] != 0 && crt_cmdline_w_copy[i] != L' ' && crt_cmdline_w_copy[i] != L'\t') i++;
+            if (crt_cmdline_w_copy[i] != 0) crt_cmdline_w_copy[i++] = 0;
+        }
     }
     if (wargc == 0)
     {
@@ -411,13 +431,57 @@ static unsigned long MSABI crt_strtoul(const char* s, char** end, int base)
     if (s == NULL) return 0;
     return strtoul(s, end, base);
 }
+static long MSABI crt_strtol(const char* s, char** end, int base)
+{
+    if (s == NULL) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    else if (*s == '+') s++;
+    unsigned long v = strtoul(s, end, base);
+    return neg ? -(long)v : (long)v;
+}
+static long long MSABI crt_strtoll(const char* s, char** end, int base)
+{
+    if (s == NULL) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    else if (*s == '+') s++;
+    unsigned long v = strtoul(s, end, base);
+    return neg ? -(long long)v : (long long)v;
+}
+static int MSABI crt_atoi(const char* s)
+{
+    return (int)crt_strtol(s, NULL, 10);
+}
+static int MSABI crt_isalpha(int c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+static int MSABI crt_isalnum(int c)
+{
+    return crt_isalpha(c) || (c >= '0' && c <= '9');
+}
+static int MSABI crt_isxdigit(int c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+static int MSABI crt_tolower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c;
+}
+static int MSABI crt__isatty(int fd)
+{
+    return (fd >= 0 && fd <= 2) ? 1 : 0;
+}
 static double MSABI crt_frexp(double x, int* exp) { if (exp) *exp = 0; return x; }
 
 /* ==================== Console / Formatlama ==================== */
 
 static void crt_console_write(const char* s, size_t len)
 {
-    for (size_t i = 0; i < len; i++) graphics_console_putc(s[i]);
+    for (size_t i = 0; i < len; i++) win32_stdout_emit_char(s[i]);
 }
 
 typedef struct
@@ -430,7 +494,7 @@ typedef struct
 
 static void crt_fmt_put(crt_fmt_t* f, char c)
 {
-    if (f->to_console) graphics_console_putc(c);
+    if (f->to_console) win32_stdout_emit_char(c);
     else if (f->buf != NULL && f->pos + 1 < f->max) f->buf[f->pos++] = c;
 }
 
@@ -517,7 +581,7 @@ static int crt_format(crt_fmt_t* f, const char* fmt, crt_va_list ap)
         }
         (void)width; (void)zero;
     }
-    if (f->buf == NULL || !f->to_console) f->buf[f->pos] = '\0';
+    if (f->buf != NULL && !f->to_console && f->max > 0) f->buf[f->pos] = '\0';
     return (int)(f->pos - start);
 }
 
@@ -569,6 +633,8 @@ static int MSABI crt___stdio_common_vsprintf(uint64_t options, char* buffer, siz
 
 static int MSABI crt_vfprintf(crt_file_t* stream, const char* fmt, crt_va_list ap)
 { return crt___stdio_common_vfprintf(0, stream, fmt, NULL, ap); }
+static int MSABI crt_vprintf(const char* fmt, crt_va_list ap)
+{ return crt___stdio_common_vfprintf(0, &crt_iob[1], fmt, NULL, ap); }
 static int MSABI crt_fprintf(crt_file_t* stream, const char* fmt, ...)
 {
     crt_va_list ap; __builtin_ms_va_start(ap, fmt);
@@ -689,8 +755,15 @@ static size_t MSABI crt_fread(void* ptr, size_t size, size_t count, crt_file_t* 
 }
 static size_t MSABI crt_fwrite(const void* ptr, size_t size, size_t count, crt_file_t* stream)
 {
-    if (stream == NULL) return 0;
-    int n = crt_k32_write((HANDLE)(uintptr_t)(4 + stream->_file), ptr, (DWORD)(size * count));
+    if (stream == NULL || ptr == NULL) return 0;
+    size_t total = size * count;
+    if (total == 0) return 0;
+    if (stream->_file == 1 || stream->_file == 2)
+    {
+        crt_console_write((const char*)ptr, total);
+        return count;
+    }
+    int n = crt_k32_write((HANDLE)(uintptr_t)(4 + stream->_file), ptr, (DWORD)total);
     return (size > 0 && n > 0) ? ((size_t)n / size) : 0;
 }
 static int MSABI crt_fclose(crt_file_t* stream)
@@ -985,7 +1058,12 @@ const win32_export_t win32_crt_exports[] = {
     { "strchr",                      (uint64_t)(uintptr_t)crt_strchr },
     { "strstr",                      (uint64_t)(uintptr_t)crt_strstr },
     { "isspace",                     (uint64_t)(uintptr_t)crt_isspace },
+    { "isalpha",                     (uint64_t)(uintptr_t)crt_isalpha },
+    { "isalnum",                     (uint64_t)(uintptr_t)crt_isalnum },
+    { "isxdigit",                    (uint64_t)(uintptr_t)crt_isxdigit },
+    { "tolower",                     (uint64_t)(uintptr_t)crt_tolower },
     { "toupper",                     (uint64_t)(uintptr_t)crt_toupper },
+    { "_isatty",                     (uint64_t)(uintptr_t)crt__isatty },
     { "strcoll",                     (uint64_t)(uintptr_t)crt_strcoll },
     { "strxfrm",                     (uint64_t)(uintptr_t)crt_strxfrm },
     { "wcslen",                      (uint64_t)(uintptr_t)crt_wcslen },
@@ -1002,12 +1080,16 @@ const win32_export_t win32_crt_exports[] = {
     { "mbrtowc",                     (uint64_t)(uintptr_t)crt_mbrtowc },
     { "wcrtomb",                     (uint64_t)(uintptr_t)crt_wcrtomb },
     { "mbsrtowcs",                   (uint64_t)(uintptr_t)crt_mbsrtowcs },
+    { "atoi",                        (uint64_t)(uintptr_t)crt_atoi },
+    { "strtol",                      (uint64_t)(uintptr_t)crt_strtol },
+    { "strtoll",                     (uint64_t)(uintptr_t)crt_strtoll },
     { "strtoul",                     (uint64_t)(uintptr_t)crt_strtoul },
     { "frexp",                       (uint64_t)(uintptr_t)crt_frexp },
     { "__stdio_common_vfprintf",     (uint64_t)(uintptr_t)crt___stdio_common_vfprintf },
     { "__stdio_common_vfwprintf",    (uint64_t)(uintptr_t)crt___stdio_common_vfwprintf },
     { "__stdio_common_vsprintf",     (uint64_t)(uintptr_t)crt___stdio_common_vsprintf },
     { "vfprintf",                    (uint64_t)(uintptr_t)crt_vfprintf },
+    { "vprintf",                     (uint64_t)(uintptr_t)crt_vprintf },
     { "fprintf",                     (uint64_t)(uintptr_t)crt_fprintf },
     { "printf",                      (uint64_t)(uintptr_t)crt_printf },
     { "puts",                        (uint64_t)(uintptr_t)crt_puts },

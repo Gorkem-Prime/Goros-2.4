@@ -3,6 +3,8 @@
 #include "pe64.h"
 #include "clr.h"
 #include "recycle_bin.h"
+#include "usb.h"
+#include "zip_extract.h"
 
 /* GOROS 2.4 Dosya Gezgini (Thunar tarzi gelismis surum):
  *  - Ust menu cubugu (Dosya, Duzen, Gorunum, Git, Yer Imi, Yardim)
@@ -811,6 +813,24 @@ static int explorer_collect_items(const explorer_state_t* state, explorer_item_t
         explorer_add_item(items, &count, max, "Recycle Bin", VPATH_TRASH, recycle_bin_get_count(), EXP_ITEM_VIRTUAL_TRASH, -1);
         explorer_add_item(items, &count, max, "File System", "/", 0, EXP_ITEM_VFS_DIR, -1);
         explorer_add_item(items, &count, max, "Network (Ethernet)", VPATH_NETWORK, 0, EXP_ITEM_VIRTUAL_NETWORK, -1);
+
+        /* Show connected USB controllers & devices in This PC */
+        const usb_controller_info_t* uhci = uhci_get_info();
+        const usb_controller_info_t* xhci = xhci_get_info();
+        if (uhci != NULL && uhci->present)
+        {
+            char ulabel[48];
+            snprintf(ulabel, sizeof(ulabel), "USB UHCI (%u device%s)",
+                     uhci->connected_ports, uhci->connected_ports == 1 ? "" : "s");
+            explorer_add_item(items, &count, max, ulabel, "/", uhci->connected_ports, EXP_ITEM_VIRTUAL_DRIVE, -1);
+        }
+        if (xhci != NULL && xhci->present)
+        {
+            char xlabel[48];
+            snprintf(xlabel, sizeof(xlabel), "USB xHCI (%u device%s)",
+                     xhci->connected_ports, xhci->connected_ports == 1 ? "" : "s");
+            explorer_add_item(items, &count, max, xlabel, "/", xhci->connected_ports, EXP_ITEM_VIRTUAL_DRIVE, -1);
+        }
         return count;
     }
 
@@ -1377,6 +1397,56 @@ static void explorer_show_properties(explorer_state_t* state)
     }
 }
 
+static int explorer_selected_is_zip(explorer_state_t* state)
+{
+    if (state == NULL || state->selected < 0) return 0;
+    explorer_item_t* items = explorer_items_buf;
+    int cnt = explorer_collect_items(state, items, EXPLORER_MAX_ENTRIES);
+    if (state->selected >= cnt) return 0;
+    const explorer_item_t* it = &items[state->selected];
+    return (it->kind == EXP_ITEM_VFS_FILE && zip_is_archive_name(it->name));
+}
+
+static void explorer_open_powershell_here(explorer_state_t* state)
+{
+    if (state == NULL) return;
+    const char* target = state->path;
+    if (state->selected >= 0)
+    {
+        explorer_item_t* items = explorer_items_buf;
+        int cnt = explorer_collect_items(state, items, EXPLORER_MAX_ENTRIES);
+        if (state->selected < cnt && items[state->selected].kind == EXP_ITEM_VFS_DIR)
+            target = items[state->selected].target;
+    }
+    if (target == NULL || target[0] != '/')
+        target = "/";
+    terminal_open_at(target);
+}
+
+static void explorer_extract_selected_zip(explorer_state_t* state)
+{
+    if (state == NULL || state->selected < 0) return;
+    explorer_item_t* items = explorer_items_buf;
+    int cnt = explorer_collect_items(state, items, EXPLORER_MAX_ENTRIES);
+    if (state->selected >= cnt) return;
+    const explorer_item_t* it = &items[state->selected];
+    if (it->kind != EXP_ITEM_VFS_FILE || !zip_is_archive_name(it->name)) return;
+
+    int files = 0;
+    int dirs = 0;
+    int rc = zip_extract_to_dir(it->target, state->path, &files, &dirs);
+    char msg[96];
+    if (rc == 0)
+    {
+        snprintf(msg, sizeof(msg), "Extracted: %d files, %d folders.", files, dirs);
+    }
+    else
+    {
+        snprintf(msg, sizeof(msg), "ZIP extract error (%d).", rc);
+    }
+    explorer_set_status(state, msg);
+}
+
 static void explorer_open_item(explorer_state_t* state, const explorer_item_t* it)
 {
     if (it == NULL) return;
@@ -1387,6 +1457,11 @@ static void explorer_open_item(explorer_state_t* state, const explorer_item_t* i
     }
     if (it->kind == EXP_ITEM_VFS_FILE)
     {
+        if (zip_is_archive_name(it->name))
+        {
+            explorer_set_status(state, "ZIP archive: right-click -> Extract Here");
+            return;
+        }
         if (state->picker_mode && state->picker_on_select != NULL)
         {
             void (*cb)(const char*) = state->picker_on_select;
@@ -1808,7 +1883,8 @@ static void explorer_draw(gui_window_t* window)
         int32_t mx = state->context_menu_x;
         int32_t my = state->context_menu_y;
         int is_trash = (strcmp(state->path, VPATH_TRASH) == 0);
-        uint32_t mh = is_trash ? 96 : 164;
+        int is_zip = (!is_trash && explorer_selected_is_zip(state));
+        uint32_t mh = is_trash ? 96 : (is_zip ? 204 : 184);
         if (mx + 200 > (int32_t)w - 6) mx = (int32_t)w - 206;
         if (my + (int32_t)mh > (int32_t)h - 24) my = (int32_t)h - (int32_t)mh - 24;
         if (mx < 4) mx = 4;
@@ -1828,14 +1904,21 @@ static void explorer_draw(gui_window_t* window)
         }
         else
         {
-            graphics_draw_string(ox + mx + 10, oy + my + 8,   "Open", 0xFF1F364A, 0, 1);
-            graphics_draw_string(ox + mx + 10, oy + my + 28,  "New Folder", 0xFF1F364A, 0, 1);
-            graphics_draw_string(ox + mx + 10, oy + my + 48,  "New Text Document", 0xFF1F364A, 0, 1);
-            graphics_draw_string(ox + mx + 10, oy + my + 68,  "Cut / Copy", 0xFF1F364A, 0, 1);
-            graphics_draw_string(ox + mx + 10, oy + my + 88,  "Paste", 0xFF1F364A, 0, 1);
-            graphics_draw_string(ox + mx + 10, oy + my + 108, "Properties", 0xFF1F364A, 0, 1);
-            graphics_draw_string(ox + mx + 10, oy + my + 128, "Delete (Recycle Bin)", 0xFFB03030, 0, 1);
-            graphics_draw_string(ox + mx + 10, oy + my + 146, "Refresh", 0xFF476075, 0, 1);
+            int32_t row_y = oy + my + 8;
+            graphics_draw_string(ox + mx + 10, row_y, "Open", 0xFF1F364A, 0, 1); row_y += 20;
+            graphics_draw_string(ox + mx + 10, row_y, "Open in PowerShell", 0xFF012456, 0, 1); row_y += 20;
+            if (is_zip)
+            {
+                graphics_draw_string(ox + mx + 10, row_y, "Extract Here", 0xFF1A5A96, 0, 1);
+                row_y += 20;
+            }
+            graphics_draw_string(ox + mx + 10, row_y, "New Folder", 0xFF1F364A, 0, 1); row_y += 20;
+            graphics_draw_string(ox + mx + 10, row_y, "New Text Document", 0xFF1F364A, 0, 1); row_y += 20;
+            graphics_draw_string(ox + mx + 10, row_y, "Cut / Copy", 0xFF1F364A, 0, 1); row_y += 20;
+            graphics_draw_string(ox + mx + 10, row_y, "Paste", 0xFF1F364A, 0, 1); row_y += 20;
+            graphics_draw_string(ox + mx + 10, row_y, "Properties", 0xFF1F364A, 0, 1); row_y += 20;
+            graphics_draw_string(ox + mx + 10, row_y, "Delete (Recycle Bin)", 0xFFB03030, 0, 1); row_y += 18;
+            graphics_draw_string(ox + mx + 10, row_y, "Refresh", 0xFF476075, 0, 1);
         }
     }
 }
@@ -1953,6 +2036,28 @@ static void explorer_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t b
         state->active_menu = -1;
         if (x >= EXPLORER_SIDEBAR_W && y >= body_y && y < body_y + (int32_t)body_h)
         {
+            explorer_item_t* items = explorer_items_buf;
+            int count = explorer_collect_items(state, items, EXPLORER_MAX_ENTRIES);
+            int index = -1;
+            if (state->view_mode == EXP_VIEW_ICON)
+            {
+                uint32_t cw = (w > EXPLORER_SIDEBAR_W) ? (w - EXPLORER_SIDEBAR_W) : 100;
+                int cols = (int)((cw - 16) / EXPLORER_GRID_CELL_W);
+                if (cols < 1) cols = 1;
+                int col = (x - EXPLORER_SIDEBAR_W - 10) / EXPLORER_GRID_CELL_W;
+                int row = (y - body_y - 10) / EXPLORER_GRID_CELL_H;
+                if (col >= 0 && col < cols && row >= 0)
+                    index = (state->scroll + row) * cols + col;
+            }
+            else
+            {
+                int row = (y - body_y - 24) / EXPLORER_ROW_HEIGHT;
+                if (y >= body_y + 24 && row >= 0)
+                    index = state->scroll + row;
+            }
+            if (index >= 0 && index < count)
+                state->selected = index;
+
             state->context_menu_x = x;
             state->context_menu_y = y;
             state->context_menu_open = 1;
@@ -2007,7 +2112,8 @@ static void explorer_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t b
         int32_t mx = state->context_menu_x;
         int32_t my = state->context_menu_y;
         int is_trash = (strcmp(state->path, VPATH_TRASH) == 0);
-        uint32_t mh = is_trash ? 96 : 164;
+        int is_zip = (!is_trash && explorer_selected_is_zip(state));
+        uint32_t mh = is_trash ? 96 : (is_zip ? 204 : 184);
         if (widgets_point_in_rect(x, y, mx, my, 200, mh))
         {
             if (is_trash)
@@ -2018,6 +2124,7 @@ static void explorer_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t b
             }
             else
             {
+                int32_t off = is_zip ? 40 : 20;
                 if (y < my + 22)
                 {
                     explorer_item_t* items = explorer_items_buf;
@@ -2025,12 +2132,14 @@ static void explorer_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t b
                     if (state->selected >= 0 && state->selected < cnt)
                         explorer_open_item(state, &items[state->selected]);
                 }
-                else if (y < my + 42) explorer_create_item(state, 1);
-                else if (y < my + 62) explorer_create_item(state, 0);
-                else if (y < my + 82) explorer_clipboard_set(state, 0);
-                else if (y < my + 102) explorer_paste(state);
-                else if (y < my + 122) explorer_show_properties(state);
-                else if (y < my + 142) explorer_delete_selected(state);
+                else if (y < my + 42) explorer_open_powershell_here(state);
+                else if (is_zip && y < my + 62) explorer_extract_selected_zip(state);
+                else if (y < my + 42 + off) explorer_create_item(state, 1);
+                else if (y < my + 62 + off) explorer_create_item(state, 0);
+                else if (y < my + 82 + off) explorer_clipboard_set(state, 0);
+                else if (y < my + 102 + off) explorer_paste(state);
+                else if (y < my + 122 + off) explorer_show_properties(state);
+                else if (y < my + 142 + off) explorer_delete_selected(state);
             }
             state->context_menu_open = 0;
             compositor_invalidate();

@@ -2,6 +2,7 @@
 #include "net.h"
 #include "tls.h"
 #include "browser_engine.h"
+#include "browser_js.h"
 
 /*
  * GOROS 2.4 - HTML/CSS document renderer for the Goros desktop.
@@ -99,6 +100,10 @@ typedef struct
     uint8_t      scale;
 } css_rule_t;
 
+#define BE_JOB_MAX_IMAGES  6
+#define BE_JOB_MAX_SCRIPTS 6
+#define BROWSER_COOKIE_MAX 24
+
 typedef struct browser_load_job
 {
     volatile uint32_t done;
@@ -107,10 +112,24 @@ typedef struct browser_load_job
     char final_url[BROWSER_URL_MAX];
     char error[BROWSER_STATUS_MAX];
     char response[BROWSER_RAW_MAX + 1];
-    char css_response[8193];
-    char external_css[8193];
+    char css_response[65537];
+    char external_css[65537];
     uint32_t raw_bytes;
     uint32_t css_bytes;
+    struct
+    {
+        char     src[BROWSER_URL_MAX];
+        uint8_t* data;
+        uint32_t len;
+    } images[BE_JOB_MAX_IMAGES];
+    int img_count;
+    struct
+    {
+        char     src[BROWSER_URL_MAX];
+        char*    data;
+        uint32_t len;
+    } scripts[BE_JOB_MAX_SCRIPTS];
+    int script_count;
     int result;
     int http_status;
     int is_https;
@@ -2386,6 +2405,99 @@ static int browser_http_status_code(const char* response)
     return code;
 }
 
+typedef struct
+{
+    char host[96];
+    char name[48];
+    char value[128];
+    int  used;
+} browser_cookie_t;
+
+static browser_cookie_t browser_cookies[BROWSER_COOKIE_MAX];
+
+static void browser_store_cookie(const char* host, const char* name, const char* value)
+{
+    if (!host || !name || !name[0]) return;
+    int free_idx = -1;
+    for (int i = 0; i < BROWSER_COOKIE_MAX; i++)
+    {
+        if (browser_cookies[i].used &&
+            br_eq_ci(browser_cookies[i].host, host) &&
+            strcmp(browser_cookies[i].name, name) == 0)
+        {
+            strncpy(browser_cookies[i].value, value ? value : "", sizeof(browser_cookies[i].value) - 1U);
+            browser_cookies[i].value[sizeof(browser_cookies[i].value) - 1U] = '\0';
+            return;
+        }
+        if (!browser_cookies[i].used && free_idx < 0) free_idx = i;
+    }
+    int slot = (free_idx >= 0) ? free_idx : 0;
+    browser_cookies[slot].used = 1;
+    strncpy(browser_cookies[slot].host, host, sizeof(browser_cookies[slot].host) - 1U);
+    browser_cookies[slot].host[sizeof(browser_cookies[slot].host) - 1U] = '\0';
+    strncpy(browser_cookies[slot].name, name, sizeof(browser_cookies[slot].name) - 1U);
+    browser_cookies[slot].name[sizeof(browser_cookies[slot].name) - 1U] = '\0';
+    strncpy(browser_cookies[slot].value, value ? value : "", sizeof(browser_cookies[slot].value) - 1U);
+    browser_cookies[slot].value[sizeof(browser_cookies[slot].value) - 1U] = '\0';
+}
+
+static void browser_store_cookies_from_response(const char* host, const char* resp, size_t resp_len)
+{
+    if (!host || !resp || resp_len == 0) return;
+    const char* body = browser_find_http_body((char*)resp, resp_len);
+    const char* p = resp;
+    while (p < body)
+    {
+        const char* nl = p;
+        while (nl < body && *nl != '\r' && *nl != '\n') nl++;
+        if ((size_t)(nl - p) > 12U && br_starts_ci(p, "Set-Cookie:"))
+        {
+            const char* cv = p + 11;
+            while (cv < nl && (*cv == ' ' || *cv == '\t')) cv++;
+            const char* eq = cv;
+            while (eq < nl && *eq != '=' && *eq != ';') eq++;
+            if (eq < nl && *eq == '=')
+            {
+                char cname[48], cval[128];
+                size_t nlen = (size_t)(eq - cv);
+                if (nlen >= sizeof(cname)) nlen = sizeof(cname) - 1U;
+                memcpy(cname, cv, nlen);
+                cname[nlen] = '\0';
+                const char* vs = eq + 1;
+                const char* ve = vs;
+                while (ve < nl && *ve != ';') ve++;
+                size_t vlen = (size_t)(ve - vs);
+                if (vlen >= sizeof(cval)) vlen = sizeof(cval) - 1U;
+                memcpy(cval, vs, vlen);
+                cval[vlen] = '\0';
+                browser_store_cookie(host, cname, cval);
+            }
+        }
+        p = nl;
+        while (p < body && (*p == '\r' || *p == '\n')) p++;
+    }
+}
+
+static size_t browser_build_cookie_header(const char* host, char* out, size_t out_size)
+{
+    if (!out || out_size == 0) return 0;
+    out[0] = '\0';
+    if (!host || !host[0]) return 0;
+    size_t used = 0;
+    for (int i = 0; i < BROWSER_COOKIE_MAX; i++)
+    {
+        if (!browser_cookies[i].used || !br_eq_ci(browser_cookies[i].host, host))
+            continue;
+        size_t need = strlen(browser_cookies[i].name) + 1U + strlen(browser_cookies[i].value) + (used ? 2U : 0U);
+        if (used + need + 1U >= out_size) break;
+        if (used > 0) { out[used++] = ';'; out[used++] = ' '; }
+        int n = snprintf(out + used, out_size - used, "%s=%s",
+                         browser_cookies[i].name, browser_cookies[i].value);
+        if (n > 0) used += (size_t)n;
+    }
+    return used;
+}
+
 static int browser_worker_fetch_once(const char* url, char* output, size_t output_size,
                                     int* out_https, int* out_status,
                                     char* error, size_t error_size)
@@ -2432,11 +2544,25 @@ static int browser_worker_fetch_once(const char* url, char* output, size_t outpu
             if (error && error_size) snprintf(error, error_size, "TCP connection failed: %s (code=%d)", host, sock);
             return sock;
         }
-        char req[640];
-        int req_len = snprintf(req, sizeof(req),
-            "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: GOROS/2.4 Browser\r\n"
-            "Accept: text/html,application/xhtml+xml,text/css,text/plain,*/*\r\n"
-            "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", path, host);
+        char cookie_hdr[384];
+        size_t clen = browser_build_cookie_header(host, cookie_hdr, sizeof(cookie_hdr));
+        char req[1024];
+        int req_len;
+        if (clen > 0)
+        {
+            req_len = snprintf(req, sizeof(req),
+                "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
+                "Cookie: %s\r\n"
+                "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36\r\n"
+                "Accept-Encoding: identity\r\n\r\n", path, host, cookie_hdr);
+        }
+        else
+        {
+            req_len = snprintf(req, sizeof(req),
+                "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
+                "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36\r\n"
+                "Accept-Encoding: identity\r\n\r\n", path, host);
+        }
         if (req_len <= 0 || (size_t)req_len >= sizeof(req) ||
             tcpip_tcp_send(sock, req, (uint32_t)req_len) <= 0)
         {
@@ -2456,6 +2582,7 @@ static int browser_worker_fetch_once(const char* url, char* output, size_t outpu
     }
 
     output[total] = '\0';
+    browser_store_cookies_from_response(host, output, total);
     total = browser_decode_chunked_http(output, total);
     output[total] = '\0';
     if (out_status) *out_status = browser_http_status_code(output);
@@ -2467,7 +2594,7 @@ static void browser_worker_fetch_stylesheets(browser_load_job_t* job, const char
     if (job == NULL || html_body == NULL) return;
     const char* p = html_body;
     int fetched = 0;
-    while (*p && fetched < 2 && job->css_bytes < sizeof(job->external_css) - 2U)
+    while (*p && fetched < 8 && job->css_bytes < sizeof(job->external_css) - 2U)
     {
         if (*p == '<' && br_starts_ci(p, "<link"))
         {
@@ -2478,11 +2605,13 @@ static void browser_worker_fetch_stylesheets(browser_load_job_t* job, const char
             if (n >= sizeof(attrs)) n = sizeof(attrs) - 1U;
             memcpy(attrs, p + 5, n);
             attrs[n] = '\0';
-            char rel[64], href[BROWSER_URL_MAX];
-            rel[0] = href[0] = '\0';
+            char rel[64], as_attr[32], href[BROWSER_URL_MAX];
+            rel[0] = as_attr[0] = href[0] = '\0';
             (void)br_get_attr(attrs, "rel", rel, sizeof(rel));
+            (void)br_get_attr(attrs, "as", as_attr, sizeof(as_attr));
             (void)br_get_attr(attrs, "href", href, sizeof(href));
-            if (href[0] && br_contains_ci(rel, "stylesheet"))
+            if (href[0] && (br_contains_ci(rel, "stylesheet") ||
+                            (br_contains_ci(rel, "preload") && br_eq_ci(as_attr, "style"))))
             {
                 char absolute[BROWSER_URL_MAX];
                 br_resolve_url(job->final_url, href, absolute, sizeof(absolute));
@@ -2516,13 +2645,175 @@ static void browser_worker_fetch_stylesheets(browser_load_job_t* job, const char
     job->external_css[job->css_bytes] = '\0';
 }
 
+static void browser_worker_fetch_images(browser_load_job_t* job, const char* html_body)
+{
+    if (job == NULL || html_body == NULL) return;
+    const size_t scratch_size = 65536U;
+    char* scratch = (char*)kmalloc(scratch_size);
+    if (scratch == NULL) return;
+
+    const char* p = html_body;
+    while (*p && job->img_count < BE_JOB_MAX_IMAGES && !job->orphaned)
+    {
+        if (*p == '<' && br_starts_ci(p, "<img"))
+        {
+            const char* gt = strchr(p, '>');
+            if (gt == NULL) break;
+            char attrs[512];
+            size_t n = (size_t)(gt - (p + 4));
+            if (n >= sizeof(attrs)) n = sizeof(attrs) - 1U;
+            memcpy(attrs, p + 4, n);
+            attrs[n] = '\0';
+
+            char src[BROWSER_URL_MAX];
+            src[0] = '\0';
+            (void)br_get_attr(attrs, "src", src, sizeof(src));
+            if (src[0] != '\0' && !br_starts_ci(src, "data:"))
+            {
+                char fetch_url[BROWSER_URL_MAX];
+                br_resolve_url(job->final_url, src, fetch_url, sizeof(fetch_url));
+
+                int got = 0, status = 0, img_https = 1;
+                char img_err[96];
+                for (int depth = 0; depth < 3 && !job->orphaned; depth++)
+                {
+                    got = browser_worker_fetch_once(fetch_url, scratch, scratch_size,
+                                                    &img_https, &status, img_err, sizeof(img_err));
+                    if (got <= 0) break;
+                    if (status == 301 || status == 302 || status == 303 ||
+                        status == 307 || status == 308)
+                    {
+                        char* hdr_body = browser_find_http_body(scratch, (size_t)got);
+                        char loc[BROWSER_URL_MAX];
+                        if (browser_extract_redirect(scratch, hdr_body, loc, sizeof(loc)))
+                        {
+                            char next_url[BROWSER_URL_MAX];
+                            br_resolve_url(fetch_url, loc, next_url, sizeof(next_url));
+                            strncpy(fetch_url, next_url, sizeof(fetch_url) - 1U);
+                            fetch_url[sizeof(fetch_url) - 1U] = '\0';
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                if (got > 0 && (status == 0 || (status >= 200 && status < 300)))
+                {
+                    char* body = browser_find_http_body(scratch, (size_t)got);
+                    size_t offset = (size_t)(body - scratch);
+                    if (offset < (size_t)got)
+                    {
+                        size_t blen = (size_t)got - offset;
+                        uint8_t* copy = (uint8_t*)kmalloc(blen);
+                        if (copy != NULL)
+                        {
+                            memcpy(copy, body, blen);
+                            int slot = job->img_count++;
+                            strncpy(job->images[slot].src, src, sizeof(job->images[slot].src) - 1U);
+                            job->images[slot].src[sizeof(job->images[slot].src) - 1U] = '\0';
+                            job->images[slot].data = copy;
+                            job->images[slot].len = (uint32_t)blen;
+                        }
+                    }
+                }
+            }
+            p = gt + 1;
+        }
+        else p++;
+    }
+
+    kfree(scratch);
+}
+
+static void browser_worker_fetch_scripts(browser_load_job_t* job, const char* html_body)
+{
+    if (job == NULL || html_body == NULL) return;
+    const size_t scratch_size = 65536U;
+    char* scratch = (char*)kmalloc(scratch_size);
+    if (scratch == NULL) return;
+
+    const char* p = html_body;
+    while (*p && job->script_count < BE_JOB_MAX_SCRIPTS && !job->orphaned)
+    {
+        if (*p == '<' && br_starts_ci(p, "<script"))
+        {
+            const char* gt = strchr(p, '>');
+            if (gt == NULL) break;
+            char attrs[512];
+            size_t n = (size_t)(gt - (p + 7));
+            if (n >= sizeof(attrs)) n = sizeof(attrs) - 1U;
+            memcpy(attrs, p + 7, n);
+            attrs[n] = '\0';
+
+            char src[BROWSER_URL_MAX];
+            src[0] = '\0';
+            (void)br_get_attr(attrs, "src", src, sizeof(src));
+            if (src[0] != '\0' && !br_starts_ci(src, "data:"))
+            {
+                char fetch_url[BROWSER_URL_MAX];
+                br_resolve_url(job->final_url, src, fetch_url, sizeof(fetch_url));
+
+                int got = 0, status = 0, js_https = 1;
+                char js_err[96];
+                for (int depth = 0; depth < 3 && !job->orphaned; depth++)
+                {
+                    got = browser_worker_fetch_once(fetch_url, scratch, scratch_size,
+                                                    &js_https, &status, js_err, sizeof(js_err));
+                    if (got <= 0) break;
+                    if (status == 301 || status == 302 || status == 303 ||
+                        status == 307 || status == 308)
+                    {
+                        char* hdr_body = browser_find_http_body(scratch, (size_t)got);
+                        char loc[BROWSER_URL_MAX];
+                        if (browser_extract_redirect(scratch, hdr_body, loc, sizeof(loc)))
+                        {
+                            char next_url[BROWSER_URL_MAX];
+                            br_resolve_url(fetch_url, loc, next_url, sizeof(next_url));
+                            strncpy(fetch_url, next_url, sizeof(fetch_url) - 1U);
+                            fetch_url[sizeof(fetch_url) - 1U] = '\0';
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                if (got > 0 && (status == 0 || (status >= 200 && status < 300)))
+                {
+                    char* body = browser_find_http_body(scratch, (size_t)got);
+                    size_t offset = (size_t)(body - scratch);
+                    if (offset < (size_t)got &&
+                        !((unsigned char)body[0] == 0x1FU && (unsigned char)body[1] == 0x8BU))
+                    {
+                        size_t blen = (size_t)got - offset;
+                        char* copy = (char*)kmalloc(blen + 1U);
+                        if (copy != NULL)
+                        {
+                            memcpy(copy, body, blen);
+                            copy[blen] = '\0';
+                            int slot = job->script_count++;
+                            strncpy(job->scripts[slot].src, src, sizeof(job->scripts[slot].src) - 1U);
+                            job->scripts[slot].src[sizeof(job->scripts[slot].src) - 1U] = '\0';
+                            job->scripts[slot].data = copy;
+                            job->scripts[slot].len = (uint32_t)blen;
+                        }
+                    }
+                }
+            }
+            p = gt + 1;
+        }
+        else p++;
+    }
+
+    kfree(scratch);
+}
+
 static void browser_load_worker(void* argument)
 {
     browser_load_job_t* job = (browser_load_job_t*)argument;
     if (job == NULL) return;
 
     job->result = 0;
-    for (int depth = 0; depth <= 4; depth++)
+    for (int depth = 0; depth <= 6; depth++)
     {
         if (job->orphaned) break;
         int got_https = 1, status = 0;
@@ -2536,7 +2827,7 @@ static void browser_load_worker(void* argument)
 
         char* body = browser_find_http_body(job->response, job->raw_bytes);
         if ((status == 301 || status == 302 || status == 303 ||
-             status == 307 || status == 308) && depth < 4)
+             status == 307 || status == 308) && depth < 6)
         {
             char location[BROWSER_URL_MAX];
             if (browser_extract_redirect(job->response, body, location, sizeof(location)))
@@ -2548,10 +2839,18 @@ static void browser_load_worker(void* argument)
                 continue;
             }
         }
+        if ((unsigned char)body[0] == 0x1FU && (unsigned char)body[1] == 0x8BU)
+        {
+            snprintf(job->error, sizeof(job->error),
+                     "Sunucu gzip sikistirmali yanit gonderdi (Accept-Encoding: identity yoksayildi).");
+            break;
+        }
         strncpy(job->final_url, job->url, sizeof(job->final_url) - 1U);
         job->final_url[sizeof(job->final_url) - 1U] = '\0';
         job->result = 1;
         browser_worker_fetch_stylesheets(job, body);
+        browser_worker_fetch_images(job, body);
+        browser_worker_fetch_scripts(job, body);
         break;
     }
     if (job->result == 0 && job->error[0] == '\0')
@@ -2563,6 +2862,14 @@ static void browser_load_worker(void* argument)
     if (job->orphaned)
     {
         if (flags & (1ULL << 9)) sti();
+        for (int ii = 0; ii < job->img_count; ii++)
+        {
+            if (job->images[ii].data != NULL) kfree(job->images[ii].data);
+        }
+        for (int si = 0; si < job->script_count; si++)
+        {
+            if (job->scripts[si].data != NULL) kfree(job->scripts[si].data);
+        }
         kfree(job);
         return;
     }
@@ -2856,10 +3163,92 @@ static void browser_download_current(browser_state_t* st)
     (void)browser_save_download(st, fname, body, body_len);
 }
 
+static void browser_normalize_omnibox(char* url, size_t url_size)
+{
+    if (url == NULL || url_size < 32U) return;
+
+    const char* s = br_skip_ws(url);
+    char trimmed[BROWSER_URL_MAX];
+    strncpy(trimmed, s, sizeof(trimmed) - 1U);
+    trimmed[sizeof(trimmed) - 1U] = '\0';
+    size_t len = strlen(trimmed);
+    while (len > 0 && (trimmed[len - 1] == ' ' || trimmed[len - 1] == '\t' ||
+                       trimmed[len - 1] == '\r' || trimmed[len - 1] == '\n'))
+        trimmed[--len] = '\0';
+    if (len == 0) return;
+
+    /* Zaten http:// veya https:// ile basliyorsa yalnizca google.com -> www.google.com normalize et */
+    if (br_starts_ci(trimmed, "http://") || br_starts_ci(trimmed, "https://"))
+    {
+        if (br_starts_ci(trimmed, "https://google.com/") || strcmp(trimmed, "https://google.com") == 0)
+        {
+            const char* rest = trimmed + 18;
+            snprintf(url, url_size, "https://www.google.com%s", rest[0] ? rest : "/");
+        }
+        else if (br_starts_ci(trimmed, "http://google.com/") || strcmp(trimmed, "http://google.com") == 0)
+        {
+            const char* rest = trimmed + 17;
+            snprintf(url, url_size, "https://www.google.com%s", rest[0] ? rest : "/");
+        }
+        else
+        {
+            strncpy(url, trimmed, url_size - 1U);
+            url[url_size - 1U] = '\0';
+        }
+        return;
+    }
+
+    int has_dot = (strchr(trimmed, '.') != NULL);
+    int has_space = (strchr(trimmed, ' ') != NULL);
+    int is_local = (br_starts_ci(trimmed, "localhost") || br_starts_ci(trimmed, "127.0.0.1"));
+
+    /* Bosluk varsa veya hic nokta (.com vb.) yoksa dogrudan arama motoruna yonlendir */
+    if ((!has_dot && !is_local) || has_space)
+    {
+        static const char hex[] = "0123456789ABCDEF";
+        char enc[BROWSER_URL_MAX];
+        size_t pos = 0;
+        for (size_t i = 0; trimmed[i] != '\0' && pos + 4U < sizeof(enc); i++)
+        {
+            unsigned char c = (unsigned char)trimmed[i];
+            int safe = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~');
+            if (safe) enc[pos++] = (char)c;
+            else if (c == ' ') enc[pos++] = '+';
+            else
+            {
+                enc[pos++] = '%';
+                enc[pos++] = hex[(c >> 4) & 0x0FU];
+                enc[pos++] = hex[c & 0x0FU];
+            }
+        }
+        enc[pos] = '\0';
+        snprintf(url, url_size, "https://www.google.com/search?q=%s", enc);
+        return;
+    }
+
+    /* Domain girildi: google.com ise www.google.com yap ve https:// ekle */
+    if (br_starts_ci(trimmed, "google.com/") || strcmp(trimmed, "google.com") == 0)
+    {
+        const char* rest = trimmed + 10;
+        snprintf(url, url_size, "https://www.google.com%s", rest[0] ? rest : "/");
+    }
+    else if (is_local)
+    {
+        snprintf(url, url_size, "http://%s", trimmed);
+    }
+    else
+    {
+        snprintf(url, url_size, "https://%s", trimmed);
+    }
+}
+
 static void browser_navigate_ex(browser_state_t* st, int record_history, int redirect_depth)
 {
     GOROS_UNUSED(redirect_depth);
     if (st == NULL) return;
+
+    browser_normalize_omnibox(st->url, sizeof(st->url));
 
     st->scroll_y = 0;
     st->http_status = 0;
@@ -3013,7 +3402,64 @@ static void browser_complete_load(browser_state_t* st)
         ns_render_plain_text(st, body, body_len, mime == NS_MIME_JSON ? "JSON" : "TEXT", vw);
     }
     else
+    {
+        /* HTML govdesindeki olasi 0x00 (null) baytlarini boslukla degistir ki
+         * ayrıştırıcı tum body_len boyunca kesilmeden okuyabilsin. */
+        for (size_t bi = 0; bi < body_len; bi++)
+        {
+            if (body[bi] == '\0')
+                body[bi] = ' ';
+        }
+        body[body_len] = '\0';
         br_build_layout(st, body, vw, job->external_css);
+        if (st->use_engine && st->engine != NULL)
+        {
+            int added_js = 0;
+            for (int si = 0; si < job->script_count; si++)
+            {
+                if (job->scripts[si].data != NULL && job->scripts[si].len > 0)
+                {
+                    if (be_add_external_script(st->engine, job->scripts[si].data,
+                                               job->scripts[si].len) == 0)
+                        added_js++;
+                }
+            }
+            if (added_js > 0 && st->engine->js_enabled)
+            {
+                be_js_run_all(st->engine);
+                be_build_render_tree(st->engine);
+                be_layout(st->engine, vw);
+                st->page_bg = st->engine->page_bg;
+                st->content_height = st->engine->content_height;
+                st->link_count = st->engine->link_count;
+            }
+            for (int ii = 0; ii < job->img_count; ii++)
+            {
+                if (job->images[ii].data != NULL && job->images[ii].len > 0)
+                {
+                    (void)be_register_image(st->engine, job->images[ii].src,
+                                            job->images[ii].data, job->images[ii].len);
+                }
+            }
+        }
+    }
+
+    for (int ii = 0; ii < job->img_count; ii++)
+    {
+        if (job->images[ii].data != NULL)
+        {
+            kfree(job->images[ii].data);
+            job->images[ii].data = NULL;
+        }
+    }
+    for (int si = 0; si < job->script_count; si++)
+    {
+        if (job->scripts[si].data != NULL)
+        {
+            kfree(job->scripts[si].data);
+            job->scripts[si].data = NULL;
+        }
+    }
 
     ns_urldb_record(st->url, st->title, st->http_status);
     st->search_match_idx = 0;
@@ -3021,10 +3467,10 @@ static void browser_complete_load(browser_state_t* st)
 
     const char* proto = st->is_https ? "HTTPS" : "HTTP";
     if (st->use_engine && st->engine != NULL)
-        snprintf(st->status, sizeof(st->status), "%s %d | DOM:%d CSS:%d RT:%d | %d links",
+        snprintf(st->status, sizeof(st->status), "%s %d | DOM:%d CSS:%d RT:%d IMG:%d | %d links",
                  proto, st->http_status, (int)st->engine->dom_count,
                  (int)st->engine->css_rule_count, (int)st->engine->render_count,
-                 st->link_count);
+                 (int)st->engine->image_count, st->link_count);
     else if (st->title[0] != '\0')
         snprintf(st->status, sizeof(st->status), "%s %d | %s | %u B | %d links | %d cookies",
                  proto, st->http_status, st->title, (unsigned)st->raw_bytes, st->link_count, ns_cookie_count);
@@ -3443,16 +3889,60 @@ static void browser_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t bu
         int32_t doc_y = (y - view_y) + st->scroll_y;
         if (st->use_engine && st->engine != NULL)
         {
-            int li = be_hit_test_link(st->engine, doc_x, doc_y);
-            if (li >= 0 && li < st->engine->link_count)
+            /* Modal pop-up / dialog aciksa once ona tiklama yonlendir */
+            if (st->engine->popup.active)
             {
-                strncpy(st->url, st->engine->links[li], sizeof(st->url) - 1);
+                (void)be_popup_click(st->engine, view_x, view_y, view_w, view_h, x, y);
+                compositor_invalidate();
+                return;
+            }
+            int32_t hit_idx = -1;
+            be_hit_type_t ht = be_hit_test(st->engine, doc_x, doc_y, &hit_idx);
+            if (ht == BE_HIT_DETAILS && hit_idx >= 0)
+            {
+                if (be_toggle_details(st->engine, hit_idx))
+                {
+                    be_build_render_tree(st->engine);
+                    be_layout(st->engine, (int32_t)view_w);
+                    st->content_height = st->engine->content_height;
+                    compositor_invalidate();
+                }
+                return;
+            }
+            if (ht == BE_HIT_LINK && hit_idx >= 0 && hit_idx < st->engine->link_count)
+            {
+                be_input_focus(st->engine, -1);
+                strncpy(st->url, st->engine->links[hit_idx], sizeof(st->url) - 1);
                 st->url[sizeof(st->url) - 1] = '\0';
                 st->url_focused = 0;
                 browser_navigate(st);
                 compositor_invalidate();
                 return;
             }
+            if (ht == BE_HIT_INPUT && hit_idx >= 0)
+            {
+                be_input_focus(st->engine, hit_idx);
+                st->url_focused = 0;
+                st->select_all = 0;
+                compositor_invalidate();
+                return;
+            }
+            if (ht == BE_HIT_BUTTON && hit_idx >= 0)
+            {
+                char submit_url[BE_URL_MAX];
+                if (be_build_form_submit_url(st->engine, hit_idx, st->url,
+                                             submit_url, sizeof(submit_url)) == 0)
+                {
+                    be_input_focus(st->engine, -1);
+                    strncpy(st->url, submit_url, sizeof(st->url) - 1);
+                    st->url[sizeof(st->url) - 1] = '\0';
+                    st->url_focused = 0;
+                    browser_navigate(st);
+                    compositor_invalidate();
+                    return;
+                }
+            }
+            be_input_focus(st->engine, -1);
         }
         for (int i = 0; i < st->cmd_count; i++)
         {
@@ -3474,6 +3964,8 @@ static void browser_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t bu
         }
     }
 
+    if (st->use_engine && st->engine != NULL)
+        be_input_focus(st->engine, -1);
     st->url_focused = 0;
     st->select_all = 0;
     compositor_invalidate();
@@ -3511,6 +4003,13 @@ static void browser_key(gui_window_t* window, char key)
 {
     browser_state_t* st = (browser_state_t*)window->user_data;
     if (st == NULL) return;
+
+    if (st->use_engine && st->engine != NULL && st->engine->popup.active)
+    {
+        (void)be_popup_key(st->engine, key);
+        compositor_invalidate();
+        return;
+    }
 
     if (key == 0x0C) /* Ctrl+L */
     {
@@ -3561,6 +4060,30 @@ static void browser_key(gui_window_t* window, char key)
         }
         compositor_invalidate();
         return;
+    }
+
+    if (!st->url_focused && st->use_engine && st->engine != NULL && st->engine->focused_input_dom >= 0)
+    {
+        int irc = be_input_key(st->engine, key);
+        if (irc == 2)
+        {
+            char submit_url[BE_URL_MAX];
+            if (be_build_form_submit_url(st->engine, st->engine->focused_input_dom,
+                                         st->url, submit_url, sizeof(submit_url)) == 0)
+            {
+                strncpy(st->url, submit_url, sizeof(st->url) - 1);
+                st->url[sizeof(st->url) - 1] = '\0';
+                be_input_focus(st->engine, -1);
+                browser_navigate(st);
+            }
+            compositor_invalidate();
+            return;
+        }
+        if (irc == 1)
+        {
+            compositor_invalidate();
+            return;
+        }
     }
 
     if (st->url_focused)

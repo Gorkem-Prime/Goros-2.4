@@ -11,6 +11,7 @@
 #define E1000_REG_CTRL       0x0000
 #define E1000_REG_STATUS     0x0008
 #define E1000_REG_ICR        0x00C0
+#define E1000_REG_IMC        0x00D8
 #define E1000_REG_IMS        0x00D0
 #define E1000_REG_RCTL       0x0100
 #define E1000_REG_TCTL       0x0400
@@ -38,6 +39,7 @@
 #define E1000_NUM_RX_DESC    16U
 #define E1000_NUM_TX_DESC    8U
 #define E1000_BUF_SIZE       2048U
+#define E1000_POLL_BUDGET    32
 
 typedef struct GOROS_PACKED
 {
@@ -61,13 +63,14 @@ typedef struct GOROS_PACKED
 } e1000_tx_desc_t;
 
 static int      e1000_present = 0;
+static volatile int e1000_polling = 0;
 static uint64_t e1000_mmio = 0;
 static uint8_t  e1000_mac[NET_MAC_LEN];
 static uint32_t e1000_rx_cur = 0;
 static uint32_t e1000_tx_cur = 0;
 
-static e1000_rx_desc_t rx_descs[E1000_NUM_RX_DESC] GOROS_ALIGNED(16);
-static e1000_tx_desc_t tx_descs[E1000_NUM_TX_DESC] GOROS_ALIGNED(16);
+static volatile e1000_rx_desc_t rx_descs[E1000_NUM_RX_DESC] GOROS_ALIGNED(16);
+static volatile e1000_tx_desc_t tx_descs[E1000_NUM_TX_DESC] GOROS_ALIGNED(16);
 static uint8_t rx_bufs[E1000_NUM_RX_DESC][E1000_BUF_SIZE] GOROS_ALIGNED(16);
 static uint8_t tx_bufs[E1000_NUM_TX_DESC][E1000_BUF_SIZE] GOROS_ALIGNED(16);
 
@@ -116,7 +119,15 @@ int e1000_initialize(void)
 
     /* Reset */
     e1000_write(E1000_REG_CTRL, e1000_read(E1000_REG_CTRL) | E1000_CTRL_RST);
-    for (volatile uint32_t i = 0; i < 100000U; i++) cpu_relax();
+    for (volatile uint32_t i = 0; i < 100000U; i++)
+    {
+        if ((e1000_read(E1000_REG_CTRL) & E1000_CTRL_RST) == 0)
+            break;
+        cpu_relax();
+    }
+    /* Tum E1000 kesmelerini kapat ve bekleyenleri temizle (polling modu) */
+    e1000_write(E1000_REG_IMC, 0xFFFFFFFFU);
+    (void)e1000_read(E1000_REG_ICR);
     e1000_write(E1000_REG_CTRL, e1000_read(E1000_REG_CTRL) | E1000_CTRL_SLU);
 
     /* MAC adresini RAL/RAH kayitlarindan oku */
@@ -130,7 +141,7 @@ int e1000_initialize(void)
     e1000_mac[5] = (uint8_t)((rah >> 8) & 0xFFU);
 
     /* RX halkasi */
-    memset(rx_descs, 0, sizeof(rx_descs));
+    memset((void*)rx_descs, 0, sizeof(rx_descs));
     for (uint32_t i = 0; i < E1000_NUM_RX_DESC; i++)
         rx_descs[i].addr = (uint64_t)(uintptr_t)rx_bufs[i];
 
@@ -143,7 +154,7 @@ int e1000_initialize(void)
     e1000_write(E1000_REG_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_SECRC);
 
     /* TX halkasi */
-    memset(tx_descs, 0, sizeof(tx_descs));
+    memset((void*)tx_descs, 0, sizeof(tx_descs));
     for (uint32_t i = 0; i < E1000_NUM_TX_DESC; i++)
     {
         tx_descs[i].addr = (uint64_t)(uintptr_t)tx_bufs[i];
@@ -181,6 +192,7 @@ int e1000_send(const void* frame, uint32_t length)
     tx_descs[cur].length = (uint16_t)length;
     tx_descs[cur].cmd = 0x0B; /* EOP | IFCS | RS */
     tx_descs[cur].status = 0;
+    __asm__ volatile("" ::: "memory");
 
     e1000_tx_cur = (cur + 1U) % E1000_NUM_TX_DESC;
     e1000_write(E1000_REG_TDT, e1000_tx_cur);
@@ -189,18 +201,32 @@ int e1000_send(const void* frame, uint32_t length)
 
 void e1000_poll(void)
 {
-    if (!e1000_present)
+    if (!e1000_present || e1000_polling)
         return;
 
-    while (rx_descs[e1000_rx_cur].status & 0x01U)
+    e1000_polling = 1;
+    int budget = E1000_POLL_BUDGET;
+    while (budget-- > 0 && (rx_descs[e1000_rx_cur].status & 0x01U))
     {
-        uint32_t len = rx_descs[e1000_rx_cur].length;
-        if (len >= sizeof(eth_header_t))
-            net_receive_frame(rx_bufs[e1000_rx_cur], len);
-
-        rx_descs[e1000_rx_cur].status = 0;
         uint32_t old = e1000_rx_cur;
-        e1000_rx_cur = (e1000_rx_cur + 1U) % E1000_NUM_RX_DESC;
+        uint8_t  status = rx_descs[old].status;
+        uint8_t  errors = rx_descs[old].errors;
+        uint32_t len = rx_descs[old].length;
+
+        if ((status & 0x02U) && errors == 0 &&
+            len >= sizeof(eth_header_t) && len <= E1000_BUF_SIZE)
+        {
+            static uint8_t frame_copy[E1000_BUF_SIZE];
+            memcpy(frame_copy, rx_bufs[old], len);
+            net_receive_frame(frame_copy, len);
+        }
+
+        rx_descs[old].status = 0;
+        rx_descs[old].errors = 0;
+        rx_descs[old].length = 0;
+        __asm__ volatile("" ::: "memory");
+        e1000_rx_cur = (old + 1U) % E1000_NUM_RX_DESC;
         e1000_write(E1000_REG_RDT, old);
     }
+    e1000_polling = 0;
 }

@@ -621,6 +621,8 @@ int tls_https_get(const char* host, uint16_t port, const char* path,
         return sock;
     }
 
+    extern void goros_net_diag(int idx, uint32_t color);
+    goros_net_diag(9, 0x00FF00FFU);
     uint8_t client_priv[32], client_pub[32], server_pub[32], shared_secret[32];
     tls_random_bytes(client_priv, 32U);
     tls_x25519_public(client_pub, client_priv);
@@ -644,6 +646,7 @@ int tls_https_get(const char* host, uint16_t port, const char* path,
         tls_set_error("ClientHello gonderilemedi.");
         return GOROS_ERR_IO;
     }
+    goros_net_diag(10, 0x00FFFFFFU);
     log_info("tls: ClientHello gonderildi (%s:%u)", host, port);
 
     /* Receive ServerHello (skip any ChangeCipherSpec records) */
@@ -689,6 +692,7 @@ int tls_https_get(const char* host, uint16_t port, const char* path,
         return GOROS_ERR_UNSUPPORTED;
     }
     tls_sha256_update(&transcript, sh, rlen);
+    goros_net_diag(11, 0x00FFAAAAU);
     log_info("tls: ServerHello alindi (suite=0x%04x, X25519)", (unsigned)suite);
 
     /* Key Schedule (RFC 8446 §7.1) */
@@ -726,6 +730,7 @@ int tls_https_get(const char* host, uint16_t port, const char* path,
     static uint8_t hs_stream[TLS_HS_STREAM_BUF];
     size_t hs_len = 0;
     int got_server_finished = 0;
+    goros_net_diag(12, 0x00AAFFAAU);
 
     for (int iter = 0; iter < 32 && !got_server_finished; iter++)
     {
@@ -820,18 +825,17 @@ int tls_https_get(const char* host, uint16_t port, const char* path,
         return GOROS_ERR_IO;
     }
 
+    goros_net_diag(13, 0x00AAAAFFU);
     log_info("tls: el sikisma tamamlandi (%s:%u, suite=0x%04x)", host, port, (unsigned)suite);
 
-    /* Send encrypted HTTP/1.1 GET request */
+    /* Send encrypted HTTP/1.0 GET request (no chunked transfer encoding) */
     uint64_t c_ap_seq = 0, s_ap_seq = 0;
     char req[640];
     int req_len = snprintf(req, sizeof(req),
-                           "GET %s HTTP/1.1\r\n"
+                           "GET %s HTTP/1.0\r\n"
                            "Host: %s\r\n"
-                           "User-Agent: Mozilla/5.0 (GOROS 2.4; x86_64) GOROS-HTML5/2.4\r\n"
-                           "Accept: text/html,application/xhtml+xml,text/plain,*/*\r\n"
-                           "Accept-Encoding: identity\r\n"
-                           "Connection: close\r\n\r\n",
+                           "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36\r\n"
+                           "Accept-Encoding: identity\r\n\r\n",
                            path, host);
     if (req_len <= 0 ||
         tls_send_encrypted(sock, suite, c_ap_key, c_ap_iv, &c_ap_seq,
@@ -868,6 +872,7 @@ int tls_https_get(const char* host, uint16_t port, const char* path,
     out_buf[total] = '\0';
     total = http_decode_chunked_inplace(out_buf, total);
     out_buf[total] = '\0';
+    goros_net_diag(14, 0x00FFFFAAU);
     tcpip_tcp_close(sock);
     log_info("tls: HTTPS yanit alindi (%s: %u byte)", host, (unsigned)total);
     return (int)total;

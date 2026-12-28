@@ -343,8 +343,13 @@ int mouse_initialize(void)
      * boylece PS/2 zaman asimi olursa bile Fare Butunlestirmesi aktif olur. */
     int vbox_ok = vbox_mouse_initialize();
 
+    uint64_t saved_flags = read_rflags();
+    cli();
+
     if (!ps2_write_command(0xAD) || !ps2_write_command(0xA7))
     {
+        (void)ps2_write_command(0xAE);
+        if (saved_flags & (1ULL << 9)) sti();
         if (vbox_ok) { mouse_ready = 1; return GOROS_OK; }
         return GOROS_ERR_IO;
     }
@@ -352,29 +357,38 @@ int mouse_initialize(void)
 
     if (!ps2_write_command(0x20) || !ps2_wait_output_full())
     {
+        (void)ps2_write_command(0xAE);
+        if (saved_flags & (1ULL << 9)) sti();
         if (vbox_ok) { mouse_ready = 1; return GOROS_OK; }
         return GOROS_ERR_IO;
     }
     uint8_t config = inb(PS2_DATA_PORT);
     config &= (uint8_t)~0x03U;
-    config |= 0x30U;
+    config |= 0x40U;             /* Set 1 translation */
+    config |= 0x30U;             /* Disable clocks temporarily */
     if (!ps2_write_command(0x60) || !ps2_write_data(config))
     {
+        (void)ps2_write_command(0xAE);
+        if (saved_flags & (1ULL << 9)) sti();
         if (vbox_ok) { mouse_ready = 1; return GOROS_OK; }
         return GOROS_ERR_IO;
     }
 
     if (!ps2_write_command(0xA8) || !ps2_write_command(0x20) || !ps2_wait_output_full())
     {
+        (void)ps2_write_command(0xAE);
+        if (saved_flags & (1ULL << 9)) sti();
         if (vbox_ok) { mouse_ready = 1; return GOROS_OK; }
         return GOROS_ERR_IO;
     }
     config = inb(PS2_DATA_PORT);
-    config |= 0x01U;             /* IRQ1 keyboard */
+    config |= 0x41U;             /* Set 1 translation + IRQ1 keyboard */
     config &= (uint8_t)~0x02U;   /* IRQ12 until setup is complete */
-    config &= (uint8_t)~0x30U;  /* Enable keyboard and auxiliary clocks */
+    config &= (uint8_t)~0x30U;   /* Enable keyboard and auxiliary clocks */
     if (!ps2_write_command(0x60) || !ps2_write_data(config) || !ps2_write_command(0xAE))
     {
+        (void)ps2_write_command(0xAE);
+        if (saved_flags & (1ULL << 9)) sti();
         if (vbox_ok) { mouse_ready = 1; return GOROS_OK; }
         return GOROS_ERR_IO;
     }
@@ -403,19 +417,23 @@ int mouse_initialize(void)
     ps2_flush_output();
 
     interrupts_register_handler(IRQ_MOUSE_VECTOR, mouse_irq_handler);
-    config |= 0x02U;
+    config |= 0x43U;             /* Set 1 translation + IRQ1 + IRQ12 */
+    config &= (uint8_t)~0x30U;   /* Both clocks enabled */
     if (!ps2_write_command(0x60) || !ps2_write_data(config))
     {
         interrupts_unregister_handler(IRQ_MOUSE_VECTOR);
+        (void)ps2_write_command(0xAE);
+        if (saved_flags & (1ULL << 9)) sti();
         if (vbox_ok) { mouse_ready = 1; return GOROS_OK; }
         return GOROS_ERR_IO;
     }
 
-    /* 8259 PIC: IRQ2 (cascade) ve IRQ12 (PS/2 fare) hatlarini kesin olarak ac. */
-    outb(0x21, (uint8_t)(inb(0x21) & ~0x04U));
+    /* 8259 PIC: IRQ1 (klavye), IRQ2 (cascade) ve IRQ12 (PS/2 fare) hatlarini kesin olarak ac. */
+    outb(0x21, (uint8_t)(inb(0x21) & ~0x06U));
     outb(0xA1, (uint8_t)(inb(0xA1) & ~0x10U));
 
     mouse_ready = 1;
+    if (saved_flags & (1ULL << 9)) sti();
     log_info("PS/2 fare etkin: IRQ12 + polling, paket=%u bayt, ID=%u, wheel=%s, vbox_abs=%s",
              packet_size, mouse_device_id, packet_size == 4U ? "aktif" : "kapali",
              vbox_mouse_present ? "aktif" : "yok");
@@ -460,20 +478,29 @@ static void vbox_mouse_poll_locked(void)
         mouse_apply_input(dx, dy, mouse_state.buttons, 0);
 }
 
-/* IRQ12 kaybolursa ana dongu yalnizca AUX kanalini ve VMMDev mutlak faresini yoklar. */
+/* 8042 cikti tamponunda kalan HEM klavye HEM fare baytlarini bosalt (deadlock onleme). */
 void mouse_poll(void)
 {
-    if (!mouse_ready) return;
     uint64_t flags = read_rflags();
     cli();
-    for (uint32_t i = 0; i < 24; i++)
+    for (uint32_t i = 0; i < 32; i++)
     {
         uint8_t status = inb(PS2_STATUS_PORT);
-        if ((status & (PS2_STATUS_OUTPUT | PS2_STATUS_AUX)) !=
-            (PS2_STATUS_OUTPUT | PS2_STATUS_AUX)) break;
-        mouse_process_byte(inb(PS2_DATA_PORT));
+        if ((status & PS2_STATUS_OUTPUT) == 0)
+            break;
+        uint8_t data = inb(PS2_DATA_PORT);
+        if (status & PS2_STATUS_AUX)
+        {
+            if (mouse_ready)
+                mouse_process_byte(data);
+        }
+        else
+        {
+            keyboard_process_scancode(data);
+        }
     }
-    vbox_mouse_poll_locked();
+    if (mouse_ready)
+        vbox_mouse_poll_locked();
     if (flags & (1ULL << 9)) sti();
 }
 

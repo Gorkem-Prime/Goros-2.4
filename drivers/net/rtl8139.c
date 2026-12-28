@@ -32,6 +32,7 @@
 #define RTL_TX_SLOTS         4U
 
 static int      rtl_present = 0;
+static volatile int rtl_polling = 0;
 static uint16_t rtl_io_base = 0;
 static uint8_t  rtl_mac[NET_MAC_LEN];
 static uint32_t rtl_rx_offset = 0;
@@ -134,10 +135,12 @@ int rtl8139_send(const void* frame, uint32_t length)
 
 void rtl8139_poll(void)
 {
-    if (!rtl_present)
+    if (!rtl_present || rtl_polling)
         return;
 
-    while ((inb((uint16_t)(rtl_io_base + RTL_REG_CMD)) & RTL_CMD_BUFE) == 0)
+    rtl_polling = 1;
+    int budget = 32;
+    while (budget-- > 0 && (inb((uint16_t)(rtl_io_base + RTL_REG_CMD)) & RTL_CMD_BUFE) == 0)
     {
         uint8_t* pkt = &rtl_rx_buffer[rtl_rx_offset];
         uint16_t status = *(const uint16_t*)pkt;
@@ -155,4 +158,5 @@ void rtl8139_poll(void)
 
         outw((uint16_t)(rtl_io_base + RTL_REG_CAPR), (uint16_t)(rtl_rx_offset - 16U));
     }
+    rtl_polling = 0;
 }

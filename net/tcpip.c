@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "net.h"
+#include "drivers.h"
 
 /* GOROS Hafif TCP/IP Yigini (Ethernet II, ARP, IPv4, ICMP Echo, UDP) */
 
@@ -223,7 +224,7 @@ int tcpip_send_ipv4(uint32_t dst_ip, uint8_t protocol,
     else if (tcpip_arp_resolve(dst_ip, dst_mac, 500) != GOROS_OK)
         return GOROS_ERR_TIMEOUT;
 
-    uint8_t pkt[NET_MTU];
+    static uint8_t pkt[NET_MTU];
     ipv4_header_t* ip = (ipv4_header_t*)pkt;
     ip->ver_ihl    = 0x45;
     ip->tos        = 0;
@@ -326,7 +327,7 @@ int tcpip_udp_send(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
     if (length > (NET_MTU - sizeof(ipv4_header_t) - sizeof(udp_header_t)))
         return GOROS_ERR_INVALID;
 
-    uint8_t buf[NET_MTU];
+    static uint8_t buf[NET_MTU];
     udp_header_t* udp = (udp_header_t*)buf;
     udp->src_port = net_htons(src_port);
     udp->dst_port = net_htons(dst_port);
@@ -347,7 +348,7 @@ static void handle_icmp(const ipv4_header_t* ip, const uint8_t* payload, uint32_
     const icmp_header_t* icmp = (const icmp_header_t*)payload;
     if (icmp->type == 8) /* Echo Request -> Reply */
     {
-        uint8_t reply[NET_MTU];
+        static uint8_t reply[NET_MTU];
         if (length > sizeof(reply))
             return;
         memcpy(reply, payload, length);
@@ -426,7 +427,7 @@ static int tcp_send_segment(tcp_socket_t* s, uint8_t flags,
     if (!dev->present || payload_len > 1400U)
         return GOROS_ERR_INVALID;
 
-    uint8_t seg[sizeof(tcp_header_t) + 1400U];
+    static uint8_t seg[sizeof(tcp_header_t) + 1400U];
     tcp_header_t* th = (tcp_header_t*)seg;
     th->src_port    = net_htons(s->local_port);
     th->dst_port    = net_htons(s->remote_port);
@@ -616,6 +617,33 @@ static int parse_ipv4_literal(const char* s, uint32_t* out_ip)
     return 1;
 }
 
+void goros_net_diag(int idx, uint32_t color)
+{
+    GOROS_UNUSED(idx);
+    GOROS_UNUSED(color);
+}
+
+static int dhcp_attempted = 0;
+
+static void tcpip_ensure_dhcp(void)
+{
+    goros_net_diag(0, 0x00FF0000U);
+    if (dhcp_attempted)
+        return;
+    const net_device_t* dev = net_get_device();
+    if (!dev->present || !dev->link_up)
+        return;
+    if (dev->ip == net_make_ip(10, 0, 2, 15))
+    {
+        dhcp_attempted = 1;
+        (void)tcpip_dhcp_acquire(2500U);
+    }
+    else
+    {
+        dhcp_attempted = 1;
+    }
+}
+
 int tcpip_dns_resolve(const char* hostname, uint32_t* out_ip, uint32_t timeout_ms)
 {
     if (hostname == NULL || hostname[0] == '\0' || out_ip == NULL)
@@ -628,13 +656,16 @@ int tcpip_dns_resolve(const char* hostname, uint32_t* out_ip, uint32_t timeout_m
     if (parse_ipv4_literal(hostname, out_ip))
         return GOROS_OK;
 
+    tcpip_ensure_dhcp();
+    dev = net_get_device();
+
     if (!dns_udp_bound)
     {
         tcpip_udp_bind(53053, dns_udp_callback);
         dns_udp_bound = 1;
     }
 
-    uint8_t pkt[320];
+    static uint8_t pkt[320];
     memset(pkt, 0, sizeof(pkt));
     uint16_t tx_id = dns_tx_id++;
     pkt[0] = (uint8_t)(tx_id >> 8);
@@ -667,6 +698,7 @@ int tcpip_dns_resolve(const char* hostname, uint32_t* out_ip, uint32_t timeout_m
     dns_waiting = 1;
 
     uint32_t dns_server = dev->dns ? dev->dns : net_make_ip(10, 0, 2, 3);
+    goros_net_diag(5, 0x0000FFFFU);
     int rc = tcpip_udp_send(dns_server, 53053, 53, pkt, off);
     if (rc != GOROS_OK)
     {
@@ -680,6 +712,7 @@ int tcpip_dns_resolve(const char* hostname, uint32_t* out_ip, uint32_t timeout_m
         net_poll();
         if (dns_resolved)
         {
+            goros_net_diag(6, 0x000080FFU);
             dns_waiting = 0;
             *out_ip = dns_result_ip;
             return GOROS_OK;
@@ -691,11 +724,205 @@ int tcpip_dns_resolve(const char* hostname, uint32_t* out_ip, uint32_t timeout_m
     return GOROS_ERR_TIMEOUT;
 }
 
+/* ==================== Lightweight DHCP Client (VMware / QEMU NAT) ==================== */
+
+static volatile int      dhcp_got_offer = 0;
+static volatile int      dhcp_got_ack = 0;
+static volatile uint32_t dhcp_xid = 0x474F5234U;
+static volatile uint32_t dhcp_yiaddr = 0;
+static volatile uint32_t dhcp_siaddr = 0;
+static volatile uint32_t dhcp_opt_mask = 0;
+static volatile uint32_t dhcp_opt_gw = 0;
+static volatile uint32_t dhcp_opt_dns = 0;
+static int               dhcp_udp_bound = 0;
+
+static void dhcp_udp_callback(uint32_t src_ip, uint16_t src_port,
+                              const void* data, uint32_t length)
+{
+    goros_net_diag(4, 0x0000FF00U);
+    GOROS_UNUSED(src_ip);
+    if (src_port != 67 || data == NULL || length < 244U)
+        return;
+
+    const uint8_t* p = (const uint8_t*)data;
+    if (p[0] != 2) /* BOOTREPLY */
+        return;
+
+    uint32_t rx_xid = ((uint32_t)p[4] << 24) | ((uint32_t)p[5] << 16) |
+                      ((uint32_t)p[6] << 8) | (uint32_t)p[7];
+    if (rx_xid != dhcp_xid)
+        return;
+
+    /* Magic cookie 99.130.83.99 */
+    if (p[236] != 99 || p[237] != 130 || p[238] != 83 || p[239] != 99)
+        return;
+
+    uint32_t yiaddr = net_make_ip(p[16], p[17], p[18], p[19]);
+    uint32_t siaddr = net_make_ip(p[20], p[21], p[22], p[23]);
+    uint8_t msg_type = 0;
+    uint32_t mask = 0, gw = 0, dns = 0;
+
+    uint32_t off = 240;
+    while (off < length)
+    {
+        uint8_t opt = p[off++];
+        if (opt == 0) continue;   /* PAD */
+        if (opt == 255) break;    /* END */
+        if (off >= length) break;
+        uint8_t len = p[off++];
+        if (off + len > length) break;
+
+        if (opt == 53 && len == 1)
+            msg_type = p[off];
+        else if (opt == 1 && len == 4)
+            mask = net_make_ip(p[off], p[off + 1], p[off + 2], p[off + 3]);
+        else if (opt == 3 && len >= 4)
+            gw = net_make_ip(p[off], p[off + 1], p[off + 2], p[off + 3]);
+        else if (opt == 6 && len >= 4)
+            dns = net_make_ip(p[off], p[off + 1], p[off + 2], p[off + 3]);
+        else if (opt == 54 && len == 4 && siaddr == 0)
+            siaddr = net_make_ip(p[off], p[off + 1], p[off + 2], p[off + 3]);
+
+        off += len;
+    }
+
+    if (yiaddr != 0)
+    {
+        dhcp_yiaddr = yiaddr;
+        dhcp_siaddr = siaddr;
+        if (mask != 0) dhcp_opt_mask = mask;
+        if (gw != 0)   dhcp_opt_gw = gw;
+        if (dns != 0)  dhcp_opt_dns = dns;
+
+        if (msg_type == 2)      dhcp_got_offer = 1; /* DHCPOFFER */
+        else if (msg_type == 5) dhcp_got_ack = 1;   /* DHCPACK */
+    }
+}
+
+static uint32_t dhcp_build_packet(uint8_t* pkt, const uint8_t mac[NET_MAC_LEN],
+                                  uint8_t msg_type, uint32_t req_ip, uint32_t server_ip)
+{
+    memset(pkt, 0, 300);
+    pkt[0] = 1; /* BOOTREQUEST */
+    pkt[1] = 1; /* HTYPE Ethernet */
+    pkt[2] = 6; /* HLEN */
+    pkt[4] = (uint8_t)(dhcp_xid >> 24);
+    pkt[5] = (uint8_t)(dhcp_xid >> 16);
+    pkt[6] = (uint8_t)(dhcp_xid >> 8);
+    pkt[7] = (uint8_t)(dhcp_xid & 0xFFU);
+    pkt[10] = 0x80; /* Broadcast flag */
+    memcpy(&pkt[28], mac, NET_MAC_LEN);
+
+    /* DHCP magic cookie */
+    pkt[236] = 99; pkt[237] = 130; pkt[238] = 83; pkt[239] = 99;
+
+    uint32_t off = 240;
+    pkt[off++] = 53; pkt[off++] = 1; pkt[off++] = msg_type;
+
+    if (msg_type == 3 && req_ip != 0) /* DHCPREQUEST */
+    {
+        pkt[off++] = 50; pkt[off++] = 4;
+        pkt[off++] = (uint8_t)(req_ip & 0xFFU);
+        pkt[off++] = (uint8_t)((req_ip >> 8) & 0xFFU);
+        pkt[off++] = (uint8_t)((req_ip >> 16) & 0xFFU);
+        pkt[off++] = (uint8_t)((req_ip >> 24) & 0xFFU);
+        if (server_ip != 0)
+        {
+            pkt[off++] = 54; pkt[off++] = 4;
+            pkt[off++] = (uint8_t)(server_ip & 0xFFU);
+            pkt[off++] = (uint8_t)((server_ip >> 8) & 0xFFU);
+            pkt[off++] = (uint8_t)((server_ip >> 16) & 0xFFU);
+            pkt[off++] = (uint8_t)((server_ip >> 24) & 0xFFU);
+        }
+    }
+
+    /* Parameter request list: Subnet, Router, DNS */
+    pkt[off++] = 55; pkt[off++] = 3;
+    pkt[off++] = 1; pkt[off++] = 3; pkt[off++] = 6;
+    pkt[off++] = 255; /* END */
+    return off;
+}
+
+int tcpip_dhcp_acquire(uint32_t timeout_ms)
+{
+    const net_device_t* dev = net_get_device();
+    if (!dev->present || !dev->link_up)
+        return GOROS_ERR_IO;
+
+    if (!dhcp_udp_bound)
+    {
+        tcpip_udp_bind(68, dhcp_udp_callback);
+        dhcp_udp_bound = 1;
+    }
+
+    dhcp_got_offer = 0;
+    dhcp_got_ack = 0;
+    dhcp_yiaddr = 0;
+    dhcp_siaddr = 0;
+    dhcp_opt_mask = 0;
+    dhcp_opt_gw = 0;
+    dhcp_opt_dns = 0;
+    dhcp_xid = 0x474F5234U ^ (uint32_t)scheduler_get_ticks();
+
+    static uint8_t pkt[300];
+    uint32_t len = dhcp_build_packet(pkt, dev->mac, 1, 0, 0); /* DHCPDISCOVER */
+    goros_net_diag(1, 0x00FF8000U);
+    (void)tcpip_udp_send(0xFFFFFFFFU, 68, 67, pkt, len);
+    goros_net_diag(2, 0x00FFFF00U);
+
+    uint64_t start = scheduler_get_ticks();
+    while ((scheduler_get_ticks() - start) < timeout_ms)
+    {
+        goros_net_diag(3, 0x0000FFFFU);
+        net_poll();
+        goros_net_diag(5, 0x000080FFU);
+        if (dhcp_got_offer)
+            break;
+        goros_net_diag(6, 0x008000FFU);
+        thread_sleep(2);
+        goros_net_diag(7, 0x00FFFFFFU);
+    }
+
+    if (!dhcp_got_offer || dhcp_yiaddr == 0)
+        return GOROS_ERR_TIMEOUT;
+
+    /* Send DHCPREQUEST for the offered IP */
+    goros_net_diag(3, 0x0080FF00U);
+    len = dhcp_build_packet(pkt, dev->mac, 3, dhcp_yiaddr, dhcp_siaddr);
+    (void)tcpip_udp_send(0xFFFFFFFFU, 68, 67, pkt, len);
+
+    start = scheduler_get_ticks();
+    while ((scheduler_get_ticks() - start) < timeout_ms)
+    {
+        net_poll();
+        if (dhcp_got_ack)
+            break;
+        thread_sleep(2);
+    }
+
+    if (!dhcp_got_ack)
+        return GOROS_ERR_TIMEOUT;
+
+    goros_net_diag(4, 0x0000FF00U);
+    uint32_t mask = dhcp_opt_mask ? dhcp_opt_mask : net_make_ip(255, 255, 255, 0);
+    uint32_t gw   = dhcp_opt_gw   ? dhcp_opt_gw   : ((dhcp_yiaddr & mask) | (2U << 24));
+    uint32_t dns  = dhcp_opt_dns  ? dhcp_opt_dns  : gw;
+    net_set_ipv4(dhcp_yiaddr, mask, gw, dns);
+    log_info("DHCP OK: IP=%u.%u.%u.%u GW=%u.%u.%u.%u DNS=%u.%u.%u.%u",
+             dhcp_yiaddr & 0xFFU, (dhcp_yiaddr >> 8) & 0xFFU,
+             (dhcp_yiaddr >> 16) & 0xFFU, (dhcp_yiaddr >> 24) & 0xFFU,
+             gw & 0xFFU, (gw >> 8) & 0xFFU, (gw >> 16) & 0xFFU, (gw >> 24) & 0xFFU,
+             dns & 0xFFU, (dns >> 8) & 0xFFU, (dns >> 16) & 0xFFU, (dns >> 24) & 0xFFU);
+    return GOROS_OK;
+}
+
 int tcpip_tcp_connect(uint32_t dst_ip, uint16_t dst_port, uint32_t timeout_ms)
 {
     const net_device_t* dev = net_get_device();
     if (!dev->present || !dev->link_up || dst_ip == 0 || dst_port == 0)
         return GOROS_ERR_IO;
+
+    tcpip_ensure_dhcp();
 
     int idx = -1;
     for (int i = 0; i < (int)NET_TCP_SOCK_MAX; i++)
@@ -720,6 +947,7 @@ int tcpip_tcp_connect(uint32_t dst_ip, uint16_t dst_port, uint32_t timeout_ms)
     s->seq = 0x10000U + (uint32_t)(scheduler_get_ticks() & 0xFFFFU);
     s->ack = 0;
 
+    goros_net_diag(7, 0x000000FFU);
     int rc = tcp_send_segment(s, TCP_FLAG_SYN, NULL, 0);
     if (rc != GOROS_OK)
     {
@@ -732,7 +960,10 @@ int tcpip_tcp_connect(uint32_t dst_ip, uint16_t dst_port, uint32_t timeout_ms)
     {
         net_poll();
         if (s->state == TCP_STATE_ESTABLISHED)
+        {
+            goros_net_diag(8, 0x008000FFU);
             return idx;
+        }
         if (s->state == TCP_STATE_REMOTE_CLOSED)
         {
             s->in_use = 0;

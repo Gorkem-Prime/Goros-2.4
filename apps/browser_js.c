@@ -6,18 +6,18 @@
  * FPU/SSE kullanmaz (int64_t). -Wall -Wextra -std=gnu11 uyumlu.
  */
 
-#define JS_MAX_VARS      256
-#define JS_MAX_OBJS      256
-#define JS_MAX_PROPS     16
+#define JS_MAX_VARS      384
+#define JS_MAX_OBJS      384
+#define JS_MAX_PROPS     24
 #define JS_MAX_ARRS      128
 #define JS_MAX_ARR_LEN   64
-#define JS_MAX_FUNCS     64
+#define JS_MAX_FUNCS     128
 #define JS_MAX_PROMISES  64
 #define JS_MAX_MICROTASKS 64
 #define JS_MAX_CUST_EL   32
-#define JS_MAX_STR_POOL  65536
-#define JS_MAX_STEPS     180000
-#define JS_MAX_DEPTH     40
+#define JS_MAX_STR_POOL  98304
+#define JS_MAX_STEPS     300000
+#define JS_MAX_DEPTH     48
 #define JS_NAME_LEN      32
 #define JS_FETCH_BUF     16384
 
@@ -114,10 +114,17 @@ typedef enum
     JS_NAT_DOC_CREATE_TEXT,
     JS_NAT_DOC_GET_BY_ID,
     JS_NAT_DOC_QUERY_SEL,
+    JS_NAT_DOC_QUERY_SEL_ALL,
+    JS_NAT_ADD_EVENT_LISTENER,
     JS_NAT_EL_APPEND_CHILD,
+    JS_NAT_EL_REMOVE_CHILD,
     JS_NAT_EL_SET_ATTR,
     JS_NAT_EL_GET_ATTR,
     JS_NAT_EL_ATTACH_SHADOW,
+    JS_NAT_CLASSLIST_ADD,
+    JS_NAT_CLASSLIST_REMOVE,
+    JS_NAT_CLASSLIST_CONTAINS,
+    JS_NAT_CLASSLIST_TOGGLE,
     JS_NAT_CUST_DEFINE,
     JS_NAT_CUST_GET,
     JS_NAT_PROM_RESOLVE,
@@ -128,8 +135,36 @@ typedef enum
     JS_NAT_RESP_TEXT,
     JS_NAT_RESP_JSON,
     JS_NAT_JSON_PARSE,
+    JS_NAT_JSON_STRINGIFY,
+    JS_NAT_OBJ_KEYS,
+    JS_NAT_SET_TIMEOUT,
+    JS_NAT_STORAGE_GET,
+    JS_NAT_STORAGE_SET,
+    JS_NAT_STORAGE_REMOVE,
+    JS_NAT_STORAGE_CLEAR,
     JS_NAT_CONSOLE_LOG,
-    JS_NAT_ARR_PUSH
+    JS_NAT_ARR_PUSH,
+    JS_NAT_ARR_POP,
+    JS_NAT_ARR_JOIN,
+    JS_NAT_ARR_INCLUDES,
+    JS_NAT_ARR_INDEXOF,
+    JS_NAT_ARR_FOREACH,
+    JS_NAT_ARR_MAP,
+    JS_NAT_ARR_FILTER,
+    JS_NAT_STR_TRIM,
+    JS_NAT_STR_LOWER,
+    JS_NAT_STR_UPPER,
+    JS_NAT_STR_INCLUDES,
+    JS_NAT_STR_STARTSWITH,
+    JS_NAT_STR_ENDSWITH,
+    JS_NAT_STR_SLICE,
+    JS_NAT_STR_SPLIT,
+    JS_NAT_STR_INDEXOF,
+    JS_NAT_STR_REPLACE,
+    JS_NAT_MATH_ABS,
+    JS_NAT_MATH_MIN,
+    JS_NAT_MATH_MAX,
+    JS_NAT_MATH_FLOOR
 } js_native_id_t;
 
 typedef enum
@@ -138,9 +173,11 @@ typedef enum
     TK_IDENT,
     TK_NUM,
     TK_STR,
-    TK_SEMI, TK_COMMA, TK_DOT, TK_COLON, TK_QMARK,
+    TK_TPL,
+    TK_SEMI, TK_COMMA, TK_DOT, TK_COLON, TK_QMARK, TK_QQ,
     TK_LPAREN, TK_RPAREN, TK_LBRACE, TK_RBRACE, TK_LBRACK, TK_RBRACK,
     TK_PLUS, TK_MINUS, TK_STAR, TK_SLASH, TK_PERCENT,
+    TK_PLUSPLUS, TK_MINUSMINUS,
     TK_EQ, TK_EQEQ, TK_EQEQEQ, TK_NEQ, TK_NEQEQ,
     TK_LT, TK_LE, TK_GT, TK_GE,
     TK_AND, TK_OR, TK_BANG,
@@ -204,6 +241,12 @@ typedef struct
     int32_t        obj_custom_el;
     int32_t        obj_promise;
     int32_t        obj_json;
+    int32_t        obj_object;
+    int32_t        obj_math;
+    int32_t        obj_storage;
+    int32_t        obj_storage_data;
+    int32_t        obj_navigator;
+    int32_t        obj_location;
 
     /* Gecici this dugumu (method cagrilari icin) */
     js_val_t       cur_this;
@@ -507,7 +550,7 @@ static void js_next_tok(js_vm_t* vm)
             if (*p == '\\' && p + 1 < vm->end) p += 2;
             else p++;
         }
-        vm->cur.type = TK_STR;
+        vm->cur.type = (q == '`') ? TK_TPL : TK_STR;
         vm->cur.start = st;
         vm->cur.len = (uint32_t)(p - st);
         if (p < vm->end && *p == q) p++;
@@ -523,7 +566,10 @@ static void js_next_tok(js_vm_t* vm)
         case ',': vm->cur.type = TK_COMMA; break;
         case '.': vm->cur.type = TK_DOT; break;
         case ':': vm->cur.type = TK_COLON; break;
-        case '?': vm->cur.type = TK_QMARK; break;
+        case '?':
+            if (p < vm->end && *p == '?') { p++; vm->cur.type = TK_QQ; }
+            else vm->cur.type = TK_QMARK;
+            break;
         case '(': vm->cur.type = TK_LPAREN; break;
         case ')': vm->cur.type = TK_RPAREN; break;
         case '{': vm->cur.type = TK_LBRACE; break;
@@ -535,10 +581,12 @@ static void js_next_tok(js_vm_t* vm)
         case '%': vm->cur.type = TK_PERCENT; break;
         case '+':
             if (p < vm->end && *p == '=') { p++; vm->cur.type = TK_PLUSEQ; }
+            else if (p < vm->end && *p == '+') { p++; vm->cur.type = TK_PLUSPLUS; }
             else vm->cur.type = TK_PLUS;
             break;
         case '-':
             if (p < vm->end && *p == '=') { p++; vm->cur.type = TK_MINUSEQ; }
+            else if (p < vm->end && *p == '-') { p++; vm->cur.type = TK_MINUSMINUS; }
             else vm->cur.type = TK_MINUS;
             break;
         case '=':
@@ -712,18 +760,190 @@ static void js_node_append_style(be_engine_t* eng, int32_t idx, const char* prop
     snprintf(dst + cur, sizeof(eng->dom[idx].style_attr) - cur, "%s:%s;", prop, val);
 }
 
+static int js_class_has(const char* list, const char* cls)
+{
+    if (!list || !cls || cls[0] == '\0') return 0;
+    size_t cl = strlen(cls);
+    const char* p = list;
+    while (*p)
+    {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        const char* st = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if ((size_t)(p - st) == cl && memcmp(st, cls, cl) == 0) return 1;
+    }
+    return 0;
+}
+
+static void js_class_add(char* list, size_t cap, const char* cls)
+{
+    if (!list || !cls || cls[0] == '\0' || js_class_has(list, cls)) return;
+    size_t cur = strlen(list);
+    size_t cl = strlen(cls);
+    if (cur == 0)
+    {
+        if (cl + 1 < cap) { memcpy(list, cls, cl + 1); }
+    }
+    else if (cur + 1 + cl + 1 < cap)
+    {
+        list[cur] = ' ';
+        memcpy(list + cur + 1, cls, cl + 1);
+    }
+}
+
+static void js_class_remove(char* list, const char* cls)
+{
+    if (!list || !cls || cls[0] == '\0') return;
+    char tmp[64];
+    size_t ti = 0;
+    size_t cl = strlen(cls);
+    const char* p = list;
+    while (*p)
+    {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        const char* st = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        size_t wl = (size_t)(p - st);
+        if (wl == cl && memcmp(st, cls, cl) == 0) continue;
+        if (ti > 0 && ti + 1 < sizeof(tmp)) tmp[ti++] = ' ';
+        for (size_t i = 0; i < wl && ti + 1 < sizeof(tmp); i++) tmp[ti++] = st[i];
+    }
+    tmp[ti] = '\0';
+    strncpy(list, tmp, 63);
+    list[63] = '\0';
+}
+
+static int js_node_matches_sel(const be_node_t* n, const char* sel)
+{
+    if (!n || n->type != BE_NODE_ELEMENT || !sel || sel[0] == '\0') return 0;
+    if (strcmp(sel, "*") == 0) return 1;
+    if (sel[0] == '#') return (n->id[0] != '\0' && js_eq_ci(n->id, sel + 1));
+    if (sel[0] == '.') return js_class_has(n->cls, sel + 1);
+    const char* dot = strchr(sel, '.');
+    if (dot)
+    {
+        size_t tl = (size_t)(dot - sel);
+        if (strlen(n->tag) != tl) return 0;
+        for (size_t i = 0; i < tl; i++)
+            if (js_tolower((uint8_t)n->tag[i]) != js_tolower((uint8_t)sel[i])) return 0;
+        return js_class_has(n->cls, dot + 1);
+    }
+    return js_eq_ci(n->tag, sel);
+}
+
+static void js_json_out_ch(char* out, size_t cap, size_t* oi, char c)
+{
+    if (*oi + 1 < cap) out[(*oi)++] = c;
+}
+
+static void js_json_out_str(char* out, size_t cap, size_t* oi, const char* s)
+{
+    while (*s && *oi + 1 < cap) out[(*oi)++] = *s++;
+}
+
+static void js_json_stringify_val(const js_vm_t* vm, js_val_t v, char* out, size_t cap, size_t* oi, int depth)
+{
+    if (depth > 8 || *oi + 2 >= cap) return;
+    if (v.type == JS_NULL || v.type == JS_UNDEF) { js_json_out_str(out, cap, oi, "null"); return; }
+    if (v.type == JS_BOOL) { js_json_out_str(out, cap, oi, v.num ? "true" : "false"); return; }
+    if (v.type == JS_NUM)
+    {
+        char nb[32];
+        snprintf(nb, sizeof(nb), "%lld", (long long)v.num);
+        js_json_out_str(out, cap, oi, nb);
+        return;
+    }
+    if (v.type == JS_STR)
+    {
+        js_json_out_ch(out, cap, oi, '"');
+        const char* s = vm->str_pool + v.str_off;
+        for (uint32_t i = 0; i < v.str_len && *oi + 2 < cap; i++)
+        {
+            char c = s[i];
+            if (c == '"' || c == '\\') { js_json_out_ch(out, cap, oi, '\\'); js_json_out_ch(out, cap, oi, c); }
+            else js_json_out_ch(out, cap, oi, c);
+        }
+        js_json_out_ch(out, cap, oi, '"');
+        return;
+    }
+    if (v.type == JS_ARR)
+    {
+        js_json_out_ch(out, cap, oi, '[');
+        const js_arr_t* a = &vm->arrs[(int32_t)v.num];
+        for (int32_t i = 0; i < a->len; i++)
+        {
+            if (i > 0) js_json_out_ch(out, cap, oi, ',');
+            js_json_stringify_val(vm, a->items[i], out, cap, oi, depth + 1);
+        }
+        js_json_out_ch(out, cap, oi, ']');
+        return;
+    }
+    if (v.type == JS_OBJ)
+    {
+        js_json_out_ch(out, cap, oi, '{');
+        const js_obj_t* o = &vm->objs[(int32_t)v.num];
+        int first = 1;
+        for (int32_t i = 0; i < o->count; i++)
+        {
+            if (!o->props[i].used || o->props[i].val.type == JS_UNDEF || o->props[i].val.type == JS_FUNC || o->props[i].val.type == JS_NATIVE)
+                continue;
+            if (!first) js_json_out_ch(out, cap, oi, ',');
+            first = 0;
+            js_json_out_ch(out, cap, oi, '"');
+            js_json_out_str(out, cap, oi, o->props[i].key);
+            js_json_out_str(out, cap, oi, "\":");
+            js_json_stringify_val(vm, o->props[i].val, out, cap, oi, depth + 1);
+        }
+        js_json_out_ch(out, cap, oi, '}');
+        return;
+    }
+    js_json_out_str(out, cap, oi, "null");
+}
+
 static js_val_t js_node_get_prop(js_vm_t* vm, int32_t idx, const char* prop)
 {
     if (idx < 0 || idx >= vm->eng->dom_count) return js_undef();
     be_node_t* n = &vm->eng->dom[idx];
-    if (strcmp(prop, "appendChild") == 0)  return js_native(JS_NAT_EL_APPEND_CHILD);
-    if (strcmp(prop, "setAttribute") == 0) return js_native(JS_NAT_EL_SET_ATTR);
-    if (strcmp(prop, "getAttribute") == 0) return js_native(JS_NAT_EL_GET_ATTR);
-    if (strcmp(prop, "attachShadow") == 0) return js_native(JS_NAT_EL_ATTACH_SHADOW);
-    if (strcmp(prop, "id") == 0)           return js_str_cstr(vm, n->id);
-    if (strcmp(prop, "className") == 0)    return js_str_cstr(vm, n->cls);
-    if (strcmp(prop, "tagName") == 0)      return js_str_cstr(vm, n->tag);
-    if (strcmp(prop, "href") == 0)         return js_str_cstr(vm, n->href);
+    if (strcmp(prop, "appendChild") == 0)      return js_native(JS_NAT_EL_APPEND_CHILD);
+    if (strcmp(prop, "removeChild") == 0)      return js_native(JS_NAT_EL_REMOVE_CHILD);
+    if (strcmp(prop, "setAttribute") == 0)     return js_native(JS_NAT_EL_SET_ATTR);
+    if (strcmp(prop, "getAttribute") == 0)     return js_native(JS_NAT_EL_GET_ATTR);
+    if (strcmp(prop, "attachShadow") == 0)     return js_native(JS_NAT_EL_ATTACH_SHADOW);
+    if (strcmp(prop, "addEventListener") == 0) return js_native(JS_NAT_ADD_EVENT_LISTENER);
+    if (strcmp(prop, "id") == 0)               return js_str_cstr(vm, n->id);
+    if (strcmp(prop, "className") == 0)        return js_str_cstr(vm, n->cls);
+    if (strcmp(prop, "tagName") == 0)          return js_str_cstr(vm, n->tag);
+    if (strcmp(prop, "href") == 0)             return js_str_cstr(vm, n->href);
+    if (strcmp(prop, "parentNode") == 0)       return (n->parent >= 0) ? js_node_val(n->parent) : js_null();
+    if (strcmp(prop, "firstChild") == 0)       return (n->first_child >= 0) ? js_node_val(n->first_child) : js_null();
+    if (strcmp(prop, "children") == 0)
+    {
+        int32_t aid = js_arr_new(vm);
+        js_val_t av = js_undef(); av.type = JS_ARR; av.num = aid;
+        if (aid >= 0)
+        {
+            for (int32_t ch = n->first_child; ch >= 0; ch = vm->eng->dom[ch].next_sibling)
+                if (vm->eng->dom[ch].type == BE_NODE_ELEMENT) js_arr_push(vm, aid, js_node_val(ch));
+        }
+        return av;
+    }
+    if (strcmp(prop, "classList") == 0)
+    {
+        int32_t oid = js_obj_new(vm);
+        js_val_t ov = js_undef();
+        ov.type = JS_OBJ; ov.num = oid;
+        if (oid >= 0)
+        {
+            js_obj_set(vm, oid, "__node",   js_node_val(idx));
+            js_obj_set(vm, oid, "add",      js_native(JS_NAT_CLASSLIST_ADD));
+            js_obj_set(vm, oid, "remove",   js_native(JS_NAT_CLASSLIST_REMOVE));
+            js_obj_set(vm, oid, "contains", js_native(JS_NAT_CLASSLIST_CONTAINS));
+            js_obj_set(vm, oid, "toggle",   js_native(JS_NAT_CLASSLIST_TOGGLE));
+        }
+        return ov;
+    }
     if (strcmp(prop, "shadowRoot") == 0)
         return (n->shadow_root >= 0) ? js_node_val(n->shadow_root) : js_null();
     if (strcmp(prop, "textContent") == 0 && n->type == BE_NODE_TEXT)
@@ -1008,6 +1228,325 @@ static js_val_t js_call_native(js_vm_t* vm, js_native_id_t id, js_val_t self, js
             }
             return js_num(0);
         }
+        case JS_NAT_DOC_QUERY_SEL_ALL:
+        {
+            int32_t aid = js_arr_new(vm);
+            js_val_t av = js_undef(); av.type = JS_ARR; av.num = aid;
+            if (aid >= 0 && argc >= 1)
+            {
+                const char* sel = js_val_cstr(vm, args[0], t0, sizeof(t0));
+                for (int32_t i = 0; i < vm->eng->dom_count; i++)
+                {
+                    if (vm->eng->dom[i].type == BE_NODE_ELEMENT &&
+                        js_node_matches_sel(&vm->eng->dom[i], sel))
+                        js_arr_push(vm, aid, js_node_val(i));
+                }
+            }
+            return av;
+        }
+        case JS_NAT_ADD_EVENT_LISTENER:
+        {
+            if (argc >= 2 && args[1].type == JS_FUNC)
+            {
+                const char* ev = js_val_cstr(vm, args[0], t0, sizeof(t0));
+                if (js_eq_ci(ev, "DOMContentLoaded") || js_eq_ci(ev, "load") || js_eq_ci(ev, "readystatechange"))
+                    js_microtask_push(vm, (int32_t)args[1].num, js_undef(), -1);
+            }
+            return js_undef();
+        }
+        case JS_NAT_EL_REMOVE_CHILD:
+        {
+            if (self.type == JS_NODE && argc >= 1 && args[0].type == JS_NODE)
+            {
+                int32_t pid = (int32_t)self.num;
+                int32_t cid = (int32_t)args[0].num;
+                if (pid >= 0 && pid < vm->eng->dom_count && cid >= 0 && cid < vm->eng->dom_count)
+                {
+                    be_node_t* p = &vm->eng->dom[pid];
+                    int32_t prev = -1;
+                    for (int32_t cur = p->first_child; cur >= 0; cur = vm->eng->dom[cur].next_sibling)
+                    {
+                        if (cur == cid)
+                        {
+                            int32_t nxt = vm->eng->dom[cur].next_sibling;
+                            if (prev >= 0) vm->eng->dom[prev].next_sibling = nxt;
+                            else p->first_child = nxt;
+                            if (p->last_child == cur) p->last_child = prev;
+                            vm->eng->dom[cur].parent = -1;
+                            vm->eng->dom[cur].next_sibling = -1;
+                            return args[0];
+                        }
+                        prev = cur;
+                    }
+                }
+            }
+            return js_null();
+        }
+        case JS_NAT_CLASSLIST_ADD:
+        case JS_NAT_CLASSLIST_REMOVE:
+        case JS_NAT_CLASSLIST_CONTAINS:
+        case JS_NAT_CLASSLIST_TOGGLE:
+        {
+            if (self.type == JS_OBJ && argc >= 1)
+            {
+                js_val_t nref = js_obj_get(vm, (int32_t)self.num, "__node");
+                if (nref.type == JS_NODE && nref.num >= 0 && nref.num < vm->eng->dom_count)
+                {
+                    be_node_t* n = &vm->eng->dom[(int32_t)nref.num];
+                    const char* cls = js_val_cstr(vm, args[0], t0, sizeof(t0));
+                    if (id == JS_NAT_CLASSLIST_ADD)      { js_class_add(n->cls, sizeof(n->cls), cls); return js_undef(); }
+                    if (id == JS_NAT_CLASSLIST_REMOVE)   { js_class_remove(n->cls, cls); return js_undef(); }
+                    if (id == JS_NAT_CLASSLIST_CONTAINS) return js_bool(js_class_has(n->cls, cls));
+                    if (js_class_has(n->cls, cls)) { js_class_remove(n->cls, cls); return js_bool(0); }
+                    js_class_add(n->cls, sizeof(n->cls), cls);
+                    return js_bool(1);
+                }
+            }
+            return js_bool(0);
+        }
+        case JS_NAT_SET_TIMEOUT:
+        {
+            if (argc >= 1 && args[0].type == JS_FUNC)
+                js_microtask_push(vm, (int32_t)args[0].num, js_undef(), -1);
+            return js_num(1);
+        }
+        case JS_NAT_STORAGE_GET:
+        {
+            if (argc < 1) return js_null();
+            js_val_t v = js_obj_get(vm, vm->obj_storage_data, js_val_cstr(vm, args[0], t0, sizeof(t0)));
+            return (v.type == JS_UNDEF) ? js_null() : v;
+        }
+        case JS_NAT_STORAGE_SET:
+        {
+            if (argc >= 2)
+                js_obj_set(vm, vm->obj_storage_data,
+                           js_val_cstr(vm, args[0], t0, sizeof(t0)),
+                           js_str_cstr(vm, js_val_cstr(vm, args[1], t1, sizeof(t1))));
+            return js_undef();
+        }
+        case JS_NAT_STORAGE_REMOVE:
+        {
+            if (argc >= 1)
+                js_obj_set(vm, vm->obj_storage_data, js_val_cstr(vm, args[0], t0, sizeof(t0)), js_undef());
+            return js_undef();
+        }
+        case JS_NAT_STORAGE_CLEAR:
+        {
+            if (vm->obj_storage_data >= 0 && vm->obj_storage_data < vm->obj_count)
+            {
+                memset(&vm->objs[vm->obj_storage_data], 0, sizeof(js_obj_t));
+                vm->objs[vm->obj_storage_data].used = 1;
+            }
+            return js_undef();
+        }
+        case JS_NAT_JSON_STRINGIFY:
+        {
+            if (argc < 1) return js_undef();
+            char out[512];
+            size_t oi = 0;
+            js_json_stringify_val(vm, args[0], out, sizeof(out), &oi, 0);
+            out[oi] = '\0';
+            return js_str_copy(vm, out, (uint32_t)oi);
+        }
+        case JS_NAT_OBJ_KEYS:
+        {
+            int32_t aid = js_arr_new(vm);
+            js_val_t av = js_undef(); av.type = JS_ARR; av.num = aid;
+            if (aid >= 0 && argc >= 1 && args[0].type == JS_OBJ)
+            {
+                const js_obj_t* o = &vm->objs[(int32_t)args[0].num];
+                for (int32_t i = 0; i < o->count; i++)
+                {
+                    if (o->props[i].used && o->props[i].val.type != JS_UNDEF)
+                        js_arr_push(vm, aid, js_str_cstr(vm, o->props[i].key));
+                }
+            }
+            return av;
+        }
+        case JS_NAT_ARR_POP:
+        {
+            if (self.type == JS_ARR && vm->arrs[(int32_t)self.num].len > 0)
+                return vm->arrs[(int32_t)self.num].items[--vm->arrs[(int32_t)self.num].len];
+            return js_undef();
+        }
+        case JS_NAT_ARR_JOIN:
+        {
+            if (self.type != JS_ARR) return js_str_cstr(vm, "");
+            const char* sep = (argc >= 1) ? js_val_cstr(vm, args[0], t0, sizeof(t0)) : ",";
+            size_t slen = strlen(sep);
+            char out[512]; size_t oi = 0;
+            js_arr_t* a = &vm->arrs[(int32_t)self.num];
+            for (int32_t i = 0; i < a->len && oi + 1 < sizeof(out); i++)
+            {
+                if (i > 0)
+                {
+                    for (size_t k = 0; k < slen && oi + 1 < sizeof(out); k++) out[oi++] = sep[k];
+                }
+                const char* s = js_val_cstr(vm, a->items[i], t1, sizeof(t1));
+                while (*s && oi + 1 < sizeof(out)) out[oi++] = *s++;
+            }
+            out[oi] = '\0';
+            return js_str_copy(vm, out, (uint32_t)oi);
+        }
+        case JS_NAT_ARR_INCLUDES:
+        case JS_NAT_ARR_INDEXOF:
+        {
+            if (self.type != JS_ARR || argc < 1)
+                return (id == JS_NAT_ARR_INCLUDES) ? js_bool(0) : js_num(-1);
+            js_arr_t* a = &vm->arrs[(int32_t)self.num];
+            for (int32_t i = 0; i < a->len; i++)
+            {
+                if (js_equals(vm, a->items[i], args[0]))
+                    return (id == JS_NAT_ARR_INCLUDES) ? js_bool(1) : js_num(i);
+            }
+            return (id == JS_NAT_ARR_INCLUDES) ? js_bool(0) : js_num(-1);
+        }
+        case JS_NAT_ARR_FOREACH:
+        case JS_NAT_ARR_MAP:
+        case JS_NAT_ARR_FILTER:
+        {
+            int32_t out_aid = (id == JS_NAT_ARR_FOREACH) ? -1 : js_arr_new(vm);
+            js_val_t out_av = js_undef();
+            if (out_aid >= 0) { out_av.type = JS_ARR; out_av.num = out_aid; }
+            if (self.type == JS_ARR && argc >= 1 && args[0].type == JS_FUNC)
+            {
+                int32_t aid = (int32_t)self.num;
+                int32_t len = vm->arrs[aid].len;
+                for (int32_t i = 0; i < len && vm->steps <= JS_MAX_STEPS; i++)
+                {
+                    js_val_t cargs[2] = { vm->arrs[aid].items[i], js_num(i) };
+                    js_val_t r = js_call_func(vm, (int32_t)args[0].num, cargs, 2);
+                    if (id == JS_NAT_ARR_MAP && out_aid >= 0) js_arr_push(vm, out_aid, r);
+                    else if (id == JS_NAT_ARR_FILTER && out_aid >= 0 && js_truthy(vm, r))
+                        js_arr_push(vm, out_aid, vm->arrs[aid].items[i]);
+                }
+            }
+            return (id == JS_NAT_ARR_FOREACH) ? js_undef() : out_av;
+        }
+        case JS_NAT_STR_TRIM:
+        {
+            if (self.type != JS_STR) return js_str_cstr(vm, "");
+            const char* s = vm->str_pool + self.str_off;
+            uint32_t b = 0, e = self.str_len;
+            while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) b++;
+            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) e--;
+            return js_str_copy(vm, s + b, e - b);
+        }
+        case JS_NAT_STR_LOWER:
+        case JS_NAT_STR_UPPER:
+        {
+            if (self.type != JS_STR) return js_str_cstr(vm, "");
+            char buf[256];
+            uint32_t l = self.str_len;
+            if (l >= sizeof(buf)) l = (uint32_t)(sizeof(buf) - 1);
+            const char* s = vm->str_pool + self.str_off;
+            for (uint32_t i = 0; i < l; i++)
+            {
+                char ch = s[i];
+                if (id == JS_NAT_STR_LOWER && ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+                else if (id == JS_NAT_STR_UPPER && ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+                buf[i] = ch;
+            }
+            buf[l] = '\0';
+            return js_str_copy(vm, buf, l);
+        }
+        case JS_NAT_STR_INCLUDES:
+        case JS_NAT_STR_STARTSWITH:
+        case JS_NAT_STR_ENDSWITH:
+        case JS_NAT_STR_INDEXOF:
+        {
+            if (self.type != JS_STR || argc < 1)
+                return (id == JS_NAT_STR_INDEXOF) ? js_num(-1) : js_bool(0);
+            const char* h = vm->str_pool + self.str_off;
+            const char* nd = js_val_cstr(vm, args[0], t0, sizeof(t0));
+            uint32_t nl = (uint32_t)strlen(nd);
+            if (id == JS_NAT_STR_STARTSWITH)
+                return js_bool(self.str_len >= nl && memcmp(h, nd, nl) == 0);
+            if (id == JS_NAT_STR_ENDSWITH)
+                return js_bool(self.str_len >= nl && memcmp(h + self.str_len - nl, nd, nl) == 0);
+            const char* found = (nl == 0) ? h : strstr(h, nd);
+            if (id == JS_NAT_STR_INDEXOF)
+                return found ? js_num((int64_t)(found - h)) : js_num(-1);
+            return js_bool(found != NULL);
+        }
+        case JS_NAT_STR_SLICE:
+        {
+            if (self.type != JS_STR) return js_str_cstr(vm, "");
+            int32_t len = (int32_t)self.str_len;
+            int32_t a = (argc >= 1) ? (int32_t)args[0].num : 0;
+            int32_t b = (argc >= 2) ? (int32_t)args[1].num : len;
+            if (a < 0) a = len + a;
+            if (b < 0) b = len + b;
+            if (a < 0) a = 0;
+            if (b > len) b = len;
+            if (b <= a) return js_str_cstr(vm, "");
+            return js_str_copy(vm, vm->str_pool + self.str_off + a, (uint32_t)(b - a));
+        }
+        case JS_NAT_STR_SPLIT:
+        {
+            int32_t aid = js_arr_new(vm);
+            js_val_t av = js_undef(); av.type = JS_ARR; av.num = aid;
+            if (self.type != JS_STR || aid < 0) return av;
+            const char* s = vm->str_pool + self.str_off;
+            const char* sep = (argc >= 1) ? js_val_cstr(vm, args[0], t0, sizeof(t0)) : "";
+            uint32_t slen = (uint32_t)strlen(sep);
+            if (slen == 0)
+            {
+                js_arr_push(vm, aid, self);
+                return av;
+            }
+            const char* cur = s;
+            const char* end = s + self.str_len;
+            while (cur <= end)
+            {
+                const char* m = strstr(cur, sep);
+                if (!m || m >= end)
+                {
+                    js_arr_push(vm, aid, js_str_copy(vm, cur, (uint32_t)(end - cur)));
+                    break;
+                }
+                js_arr_push(vm, aid, js_str_copy(vm, cur, (uint32_t)(m - cur)));
+                cur = m + slen;
+            }
+            return av;
+        }
+        case JS_NAT_STR_REPLACE:
+        {
+            if (self.type != JS_STR || argc < 2) return self;
+            const char* s = vm->str_pool + self.str_off;
+            const char* nd = js_val_cstr(vm, args[0], t0, sizeof(t0));
+            const char* rp = js_val_cstr(vm, args[1], t1, sizeof(t1));
+            const char* m = strstr(s, nd);
+            if (!m || nd[0] == '\0') return self;
+            char out[512];
+            size_t pl = (size_t)(m - s);
+            if (pl >= sizeof(out)) pl = sizeof(out) - 1;
+            memcpy(out, s, pl);
+            size_t oi = pl;
+            while (*rp && oi + 1 < sizeof(out)) out[oi++] = *rp++;
+            const char* tail = m + strlen(nd);
+            while (*tail && oi + 1 < sizeof(out)) out[oi++] = *tail++;
+            out[oi] = '\0';
+            return js_str_copy(vm, out, (uint32_t)oi);
+        }
+        case JS_NAT_MATH_ABS:
+            return js_num((argc >= 1 && args[0].num < 0) ? -args[0].num : (argc >= 1 ? args[0].num : 0));
+        case JS_NAT_MATH_FLOOR:
+            return js_num((argc >= 1) ? args[0].num : 0);
+        case JS_NAT_MATH_MIN:
+        {
+            if (argc < 1) return js_num(0);
+            int64_t m = args[0].num;
+            for (int32_t i = 1; i < argc; i++) if (args[i].num < m) m = args[i].num;
+            return js_num(m);
+        }
+        case JS_NAT_MATH_MAX:
+        {
+            if (argc < 1) return js_num(0);
+            int64_t m = args[0].num;
+            for (int32_t i = 1; i < argc; i++) if (args[i].num > m) m = args[i].num;
+            return js_num(m);
+        }
         case JS_NAT_CONSOLE_LOG:
         {
             return js_undef();
@@ -1048,6 +1587,52 @@ static js_val_t js_eval_primary(js_vm_t* vm)
         js_val_t v = js_str_copy(vm, vm->cur.start, vm->cur.len);
         js_next_tok(vm);
         return v;
+    }
+    if (vm->cur.type == TK_TPL)
+    {
+        const char* ts = vm->cur.start;
+        const char* te = ts + vm->cur.len;
+        js_next_tok(vm);
+        char out[512];
+        size_t oi = 0;
+        const char* p = ts;
+        while (p < te && oi + 1 < sizeof(out))
+        {
+            if (p[0] == '$' && p + 1 < te && p[1] == '{')
+            {
+                p += 2;
+                const char* es = p;
+                int br = 1;
+                while (p < te && br > 0)
+                {
+                    if (*p == '{') br++;
+                    else if (*p == '}') br--;
+                    if (br > 0) p++;
+                }
+                size_t elen = (size_t)(p - es);
+                if (p < te && *p == '}') p++;
+                if (elen > 0)
+                {
+                    const char* s_src = vm->src;
+                    const char* s_end = vm->end;
+                    const char* s_pos = vm->pos;
+                    js_tok_t    s_cur = vm->cur;
+                    vm->src = es; vm->end = es + elen; vm->pos = es;
+                    js_next_tok(vm);
+                    js_val_t ev = js_parse_expr(vm);
+                    vm->src = s_src; vm->end = s_end; vm->pos = s_pos; vm->cur = s_cur;
+                    char tmp[128];
+                    const char* sv = js_val_cstr(vm, ev, tmp, sizeof(tmp));
+                    while (*sv && oi + 1 < sizeof(out)) out[oi++] = *sv++;
+                }
+            }
+            else
+            {
+                out[oi++] = *p++;
+            }
+        }
+        out[oi] = '\0';
+        return js_str_copy(vm, out, (uint32_t)oi);
     }
     if (js_tok_is(vm, "true"))      { js_next_tok(vm); return js_bool(1); }
     if (js_tok_is(vm, "false"))     { js_next_tok(vm); return js_bool(0); }
@@ -1307,6 +1892,11 @@ static js_val_t js_get_member(js_vm_t* vm, js_val_t obj, const char* prop)
                 int32_t hi = be_dom_find_by_selector(vm->eng, "head");
                 return (hi >= 0) ? js_node_val(hi) : js_null();
             }
+            if (strcmp(prop, "documentElement") == 0)
+            {
+                int32_t hi = be_dom_find_by_selector(vm->eng, "html");
+                return (hi >= 0) ? js_node_val(hi) : js_node_val(0);
+            }
             if (strcmp(prop, "title") == 0)
                 return js_str_cstr(vm, vm->eng->title);
         }
@@ -1320,12 +1910,30 @@ static js_val_t js_get_member(js_vm_t* vm, js_val_t obj, const char* prop)
     }
     if (obj.type == JS_ARR)
     {
-        if (strcmp(prop, "length") == 0) return js_num(vm->arrs[(int32_t)obj.num].len);
-        if (strcmp(prop, "push") == 0)   return js_native(JS_NAT_ARR_PUSH);
+        if (strcmp(prop, "length") == 0)   return js_num(vm->arrs[(int32_t)obj.num].len);
+        if (strcmp(prop, "push") == 0)     return js_native(JS_NAT_ARR_PUSH);
+        if (strcmp(prop, "pop") == 0)      return js_native(JS_NAT_ARR_POP);
+        if (strcmp(prop, "join") == 0)     return js_native(JS_NAT_ARR_JOIN);
+        if (strcmp(prop, "includes") == 0) return js_native(JS_NAT_ARR_INCLUDES);
+        if (strcmp(prop, "indexOf") == 0)  return js_native(JS_NAT_ARR_INDEXOF);
+        if (strcmp(prop, "forEach") == 0)  return js_native(JS_NAT_ARR_FOREACH);
+        if (strcmp(prop, "map") == 0)      return js_native(JS_NAT_ARR_MAP);
+        if (strcmp(prop, "filter") == 0)   return js_native(JS_NAT_ARR_FILTER);
     }
     if (obj.type == JS_STR)
     {
-        if (strcmp(prop, "length") == 0) return js_num(obj.str_len);
+        if (strcmp(prop, "length") == 0)      return js_num(obj.str_len);
+        if (strcmp(prop, "trim") == 0)        return js_native(JS_NAT_STR_TRIM);
+        if (strcmp(prop, "toLowerCase") == 0) return js_native(JS_NAT_STR_LOWER);
+        if (strcmp(prop, "toUpperCase") == 0) return js_native(JS_NAT_STR_UPPER);
+        if (strcmp(prop, "includes") == 0)    return js_native(JS_NAT_STR_INCLUDES);
+        if (strcmp(prop, "startsWith") == 0)  return js_native(JS_NAT_STR_STARTSWITH);
+        if (strcmp(prop, "endsWith") == 0)    return js_native(JS_NAT_STR_ENDSWITH);
+        if (strcmp(prop, "slice") == 0)       return js_native(JS_NAT_STR_SLICE);
+        if (strcmp(prop, "substring") == 0)   return js_native(JS_NAT_STR_SLICE);
+        if (strcmp(prop, "split") == 0)       return js_native(JS_NAT_STR_SPLIT);
+        if (strcmp(prop, "indexOf") == 0)     return js_native(JS_NAT_STR_INDEXOF);
+        if (strcmp(prop, "replace") == 0)     return js_native(JS_NAT_STR_REPLACE);
     }
     return js_undef();
 }
@@ -1521,12 +2129,14 @@ static js_val_t js_eval_eq(js_vm_t* vm)
 static js_val_t js_eval_logic(js_vm_t* vm)
 {
     js_val_t l = js_eval_eq(vm);
-    while (vm->cur.type == TK_AND || vm->cur.type == TK_OR)
+    while (vm->cur.type == TK_AND || vm->cur.type == TK_OR || vm->cur.type == TK_QQ)
     {
         js_tok_type_t op = vm->cur.type;
         js_next_tok(vm);
         js_val_t r = js_eval_eq(vm);
-        l = (op == TK_AND) ? (js_truthy(vm, l) ? r : l) : (js_truthy(vm, l) ? l : r);
+        if (op == TK_AND)      l = js_truthy(vm, l) ? r : l;
+        else if (op == TK_OR)  l = js_truthy(vm, l) ? l : r;
+        else                   l = (l.type == JS_NULL || l.type == JS_UNDEF) ? r : l;
     }
     return l;
 }
@@ -1534,7 +2144,7 @@ static js_val_t js_eval_logic(js_vm_t* vm)
 static js_val_t js_parse_expr(js_vm_t* vm)
 {
     if (++vm->steps > JS_MAX_STEPS || vm->depth > JS_MAX_DEPTH) return js_undef();
-    /* Basit degisken atamasi: ident = expr */
+    /* Basit degisken atamasi: ident = expr, +=, -=, ++, -- */
     if (vm->cur.type == TK_IDENT)
     {
         const char* sp = vm->pos;
@@ -1557,6 +2167,29 @@ static js_val_t js_parse_expr(js_vm_t* vm)
             js_val_t res = js_num(cur.num + rhs.num);
             js_var_set(vm, name, res, 0);
             return res;
+        }
+        if (vm->cur.type == TK_MINUSEQ)
+        {
+            js_next_tok(vm);
+            js_val_t rhs = js_parse_expr(vm);
+            js_val_t cur = js_var_get(vm, name);
+            js_val_t res = js_num(cur.num - rhs.num);
+            js_var_set(vm, name, res, 0);
+            return res;
+        }
+        if (vm->cur.type == TK_PLUSPLUS)
+        {
+            js_next_tok(vm);
+            js_val_t cur = js_var_get(vm, name);
+            js_var_set(vm, name, js_num(cur.num + 1), 0);
+            return cur;
+        }
+        if (vm->cur.type == TK_MINUSMINUS)
+        {
+            js_next_tok(vm);
+            js_val_t cur = js_var_get(vm, name);
+            js_var_set(vm, name, js_num(cur.num - 1), 0);
+            return cur;
         }
         vm->pos = sp;
         vm->cur = sc;
@@ -1973,11 +2606,19 @@ static void js_init_globals(js_vm_t* vm)
     vm->obj_custom_el = js_obj_new(vm);
     vm->obj_promise = js_obj_new(vm);
     vm->obj_json = js_obj_new(vm);
+    vm->obj_object = js_obj_new(vm);
+    vm->obj_math = js_obj_new(vm);
+    vm->obj_storage = js_obj_new(vm);
+    vm->obj_storage_data = js_obj_new(vm);
+    vm->obj_navigator = js_obj_new(vm);
+    vm->obj_location = js_obj_new(vm);
 
-    js_obj_set(vm, vm->obj_document, "createElement",  js_native(JS_NAT_DOC_CREATE_ELEMENT));
-    js_obj_set(vm, vm->obj_document, "createTextNode", js_native(JS_NAT_DOC_CREATE_TEXT));
-    js_obj_set(vm, vm->obj_document, "getElementById", js_native(JS_NAT_DOC_GET_BY_ID));
-    js_obj_set(vm, vm->obj_document, "querySelector",  js_native(JS_NAT_DOC_QUERY_SEL));
+    js_obj_set(vm, vm->obj_document, "createElement",    js_native(JS_NAT_DOC_CREATE_ELEMENT));
+    js_obj_set(vm, vm->obj_document, "createTextNode",   js_native(JS_NAT_DOC_CREATE_TEXT));
+    js_obj_set(vm, vm->obj_document, "getElementById",   js_native(JS_NAT_DOC_GET_BY_ID));
+    js_obj_set(vm, vm->obj_document, "querySelector",    js_native(JS_NAT_DOC_QUERY_SEL));
+    js_obj_set(vm, vm->obj_document, "querySelectorAll", js_native(JS_NAT_DOC_QUERY_SEL_ALL));
+    js_obj_set(vm, vm->obj_document, "addEventListener", js_native(JS_NAT_ADD_EVENT_LISTENER));
 
     js_obj_set(vm, vm->obj_custom_el, "define", js_native(JS_NAT_CUST_DEFINE));
     js_obj_set(vm, vm->obj_custom_el, "get",    js_native(JS_NAT_CUST_GET));
@@ -1985,8 +2626,31 @@ static void js_init_globals(js_vm_t* vm)
     js_obj_set(vm, vm->obj_promise, "resolve", js_native(JS_NAT_PROM_RESOLVE));
     js_obj_set(vm, vm->obj_promise, "reject",  js_native(JS_NAT_PROM_REJECT));
 
-    js_obj_set(vm, vm->obj_json, "parse", js_native(JS_NAT_JSON_PARSE));
-    js_obj_set(vm, vm->obj_console, "log", js_native(JS_NAT_CONSOLE_LOG));
+    js_obj_set(vm, vm->obj_json, "parse",     js_native(JS_NAT_JSON_PARSE));
+    js_obj_set(vm, vm->obj_json, "stringify", js_native(JS_NAT_JSON_STRINGIFY));
+
+    js_obj_set(vm, vm->obj_object, "keys", js_native(JS_NAT_OBJ_KEYS));
+
+    js_obj_set(vm, vm->obj_math, "abs",   js_native(JS_NAT_MATH_ABS));
+    js_obj_set(vm, vm->obj_math, "min",   js_native(JS_NAT_MATH_MIN));
+    js_obj_set(vm, vm->obj_math, "max",   js_native(JS_NAT_MATH_MAX));
+    js_obj_set(vm, vm->obj_math, "floor", js_native(JS_NAT_MATH_FLOOR));
+    js_obj_set(vm, vm->obj_math, "ceil",  js_native(JS_NAT_MATH_FLOOR));
+    js_obj_set(vm, vm->obj_math, "round", js_native(JS_NAT_MATH_FLOOR));
+
+    js_obj_set(vm, vm->obj_storage, "getItem",    js_native(JS_NAT_STORAGE_GET));
+    js_obj_set(vm, vm->obj_storage, "setItem",    js_native(JS_NAT_STORAGE_SET));
+    js_obj_set(vm, vm->obj_storage, "removeItem", js_native(JS_NAT_STORAGE_REMOVE));
+    js_obj_set(vm, vm->obj_storage, "clear",      js_native(JS_NAT_STORAGE_CLEAR));
+
+    js_obj_set(vm, vm->obj_navigator, "userAgent", js_str_cstr(vm, "GorosBrowser/2.4 (Goros OS; x86_64)"));
+    js_obj_set(vm, vm->obj_location, "href",     js_str_cstr(vm, ""));
+    js_obj_set(vm, vm->obj_location, "pathname", js_str_cstr(vm, "/"));
+
+    js_obj_set(vm, vm->obj_console, "log",   js_native(JS_NAT_CONSOLE_LOG));
+    js_obj_set(vm, vm->obj_console, "warn",  js_native(JS_NAT_CONSOLE_LOG));
+    js_obj_set(vm, vm->obj_console, "error", js_native(JS_NAT_CONSOLE_LOG));
+    js_obj_set(vm, vm->obj_console, "info",  js_native(JS_NAT_CONSOLE_LOG));
 
     js_val_t vdoc = { JS_OBJ, vm->obj_document, 0, 0 };
     js_val_t vwin = { JS_OBJ, vm->obj_window, 0, 0 };
@@ -1994,20 +2658,42 @@ static void js_init_globals(js_vm_t* vm)
     js_val_t vcel = { JS_OBJ, vm->obj_custom_el, 0, 0 };
     js_val_t vprm = { JS_OBJ, vm->obj_promise, 0, 0 };
     js_val_t vjsn = { JS_OBJ, vm->obj_json, 0, 0 };
+    js_val_t vobj = { JS_OBJ, vm->obj_object, 0, 0 };
+    js_val_t vmth = { JS_OBJ, vm->obj_math, 0, 0 };
+    js_val_t vstr = { JS_OBJ, vm->obj_storage, 0, 0 };
+    js_val_t vnav = { JS_OBJ, vm->obj_navigator, 0, 0 };
+    js_val_t vloc = { JS_OBJ, vm->obj_location, 0, 0 };
 
-    js_obj_set(vm, vm->obj_window, "document", vdoc);
-    js_obj_set(vm, vm->obj_window, "customElements", vcel);
-    js_obj_set(vm, vm->obj_window, "Promise", vprm);
-    js_obj_set(vm, vm->obj_window, "JSON", vjsn);
-    js_obj_set(vm, vm->obj_window, "fetch", js_native(JS_NAT_FETCH));
+    js_obj_set(vm, vm->obj_window, "document",             vdoc);
+    js_obj_set(vm, vm->obj_window, "customElements",       vcel);
+    js_obj_set(vm, vm->obj_window, "Promise",              vprm);
+    js_obj_set(vm, vm->obj_window, "JSON",                 vjsn);
+    js_obj_set(vm, vm->obj_window, "Object",               vobj);
+    js_obj_set(vm, vm->obj_window, "Math",                 vmth);
+    js_obj_set(vm, vm->obj_window, "localStorage",         vstr);
+    js_obj_set(vm, vm->obj_window, "sessionStorage",       vstr);
+    js_obj_set(vm, vm->obj_window, "navigator",            vnav);
+    js_obj_set(vm, vm->obj_window, "location",             vloc);
+    js_obj_set(vm, vm->obj_window, "fetch",                js_native(JS_NAT_FETCH));
+    js_obj_set(vm, vm->obj_window, "setTimeout",           js_native(JS_NAT_SET_TIMEOUT));
+    js_obj_set(vm, vm->obj_window, "requestAnimationFrame",js_native(JS_NAT_SET_TIMEOUT));
+    js_obj_set(vm, vm->obj_window, "addEventListener",     js_native(JS_NAT_ADD_EVENT_LISTENER));
 
-    js_var_set(vm, "document", vdoc, 1);
-    js_var_set(vm, "window", vwin, 1);
-    js_var_set(vm, "console", vcon, 1);
-    js_var_set(vm, "customElements", vcel, 1);
-    js_var_set(vm, "Promise", vprm, 1);
-    js_var_set(vm, "JSON", vjsn, 1);
-    js_var_set(vm, "fetch", js_native(JS_NAT_FETCH), 1);
+    js_var_set(vm, "document",              vdoc, 1);
+    js_var_set(vm, "window",                vwin, 1);
+    js_var_set(vm, "console",               vcon, 1);
+    js_var_set(vm, "customElements",        vcel, 1);
+    js_var_set(vm, "Promise",               vprm, 1);
+    js_var_set(vm, "JSON",                  vjsn, 1);
+    js_var_set(vm, "Object",                vobj, 1);
+    js_var_set(vm, "Math",                  vmth, 1);
+    js_var_set(vm, "localStorage",          vstr, 1);
+    js_var_set(vm, "sessionStorage",        vstr, 1);
+    js_var_set(vm, "navigator",             vnav, 1);
+    js_var_set(vm, "location",              vloc, 1);
+    js_var_set(vm, "fetch",                 js_native(JS_NAT_FETCH), 1);
+    js_var_set(vm, "setTimeout",            js_native(JS_NAT_SET_TIMEOUT), 1);
+    js_var_set(vm, "requestAnimationFrame", js_native(JS_NAT_SET_TIMEOUT), 1);
 }
 
 static void js_exec_buf(js_vm_t* vm, const char* src, uint32_t len)

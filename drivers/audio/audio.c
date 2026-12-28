@@ -71,30 +71,38 @@ static void sb16_mixer_write(uint8_t reg, uint8_t value)
 
 static void sb16_apply_volume(void)
 {
-    /* Ses seviyesi PCM ornegine tek seferlik olarak uygulanir;
-     * donanim mikserini cift kisilmayi onlemek icin tam gucte tut. */
-    uint8_t sp_val = (audio_volume > 0) ? 0xFFU : 0x00U;
-    uint8_t s16_val = (audio_volume > 0) ? 0xF8U : 0x00U;
-    uint8_t gain_val = (audio_volume > 0) ? 0xC0U : 0x00U; /* +12 dB output gain */
-    sb16_mixer_write(0x22, sp_val);   /* Master (SBPro uyumlu) */
-    sb16_mixer_write(0x04, sp_val);   /* Voice/PCM (SBPro uyumlu) */
-    sb16_mixer_write(0x30, s16_val);  /* SB16 Master L */
-    sb16_mixer_write(0x31, s16_val);  /* SB16 Master R */
-    sb16_mixer_write(0x32, s16_val);  /* SB16 Voice L */
-    sb16_mixer_write(0x33, s16_val);  /* SB16 Voice R */
-    sb16_mixer_write(0x41, gain_val); /* SB16 Output Gain L (+12 dB) */
-    sb16_mixer_write(0x42, gain_val); /* SB16 Output Gain R (+12 dB) */
-    sb16_mixer_write(0x44, 0x80U);    /* Treble L (flat) */
-    sb16_mixer_write(0x45, 0x80U);    /* Treble R (flat) */
-    sb16_mixer_write(0x46, 0x80U);    /* Bass L (flat) */
-    sb16_mixer_write(0x47, 0x80U);    /* Bass R (flat) */
+    uint32_t v = audio_volume;
+    if (v > 100U) v = 100U;
+    uint8_t sbpro_ch = (uint8_t)((v * 15U) / 100U);       /* 0..15 */
+    uint8_t sbpro_val = (uint8_t)((sbpro_ch << 4) | sbpro_ch);
+    uint8_t s16_val = (uint8_t)(((v * 31U) / 100U) << 3); /* 0x00..0xF8 */
+    uint8_t gain_val = (v >= 80U) ? 0xC0U : ((v >= 45U) ? 0x40U : 0x00U);
+    sb16_mixer_write(0x22, sbpro_val); /* Master (SBPro) */
+    sb16_mixer_write(0x04, sbpro_val); /* Voice/PCM (SBPro) */
+    sb16_mixer_write(0x30, s16_val);   /* SB16 Master L */
+    sb16_mixer_write(0x31, s16_val);   /* SB16 Master R */
+    sb16_mixer_write(0x32, s16_val);   /* SB16 Voice L */
+    sb16_mixer_write(0x33, s16_val);   /* SB16 Voice R */
+    sb16_mixer_write(0x41, gain_val);  /* SB16 Output Gain L */
+    sb16_mixer_write(0x42, gain_val);  /* SB16 Output Gain R */
+    sb16_mixer_write(0x44, 0x80U);     /* Treble L (flat) */
+    sb16_mixer_write(0x45, 0x80U);     /* Treble R (flat) */
+    sb16_mixer_write(0x46, 0x80U);     /* Bass L (flat) */
+    sb16_mixer_write(0x47, 0x80U);     /* Bass R (flat) */
 }
 
 extern int ac97_initialize(void);
 extern int ac97_is_present(void);
 extern void ac97_set_sample_rate(uint16_t rate);
+extern void ac97_set_volume(uint8_t volume);
 extern int ac97_play_pcm16(const int16_t* samples, uint32_t sample_count);
 extern int hda_initialize(void);
+extern int es1371_initialize(void);
+extern int es1371_is_present(void);
+extern void es1371_set_volume(uint8_t volume);
+extern void es1371_stop(void);
+extern void es1371_tick(void);
+extern int es1371_play_u8_mono(const uint8_t* samples, uint32_t frames, uint32_t rate);
 
 static int16_t ac97_pcm_buffer[65534] GOROS_ALIGNED(64);
 
@@ -122,6 +130,30 @@ static int ac97_play_u8_mono(const uint8_t* samples, uint32_t frames, uint16_t r
     return ac97_play_pcm16(ac97_pcm_buffer, frames * 2U);
 }
 
+static int audio_has_pcm_device(void)
+{
+    return sb16_ready || es1371_is_present() || ac97_is_present();
+}
+
+static int sb16_play_pcm(const uint8_t* samples, uint32_t length);
+
+static int audio_play_buffer(const uint8_t* samples, uint32_t frames, uint32_t rate)
+{
+    if (sb16_ready)
+        return sb16_play_pcm(samples, frames);
+    if (es1371_is_present())
+        return es1371_play_u8_mono(samples, frames, rate);
+    return ac97_play_u8_mono(samples, frames, (uint16_t)rate);
+}
+
+static const char* audio_backend_name(void)
+{
+    if (sb16_ready) return "SB16";
+    if (es1371_is_present()) return "ES1371";
+    if (ac97_is_present()) return "AC'97";
+    return "PC Speaker";
+}
+
 int audio_initialize(void)
 {
     audio_ready = 0;
@@ -130,8 +162,9 @@ int audio_initialize(void)
     audio_saved_volume = 100;
     audio_stop();
 
-    /* PCI ses denetleyicilerini algila (Intel HDA / AC'97) */
+    /* PCI ses denetleyicilerini algila (Intel HDA / Ensoniq ES1371 / AC'97) */
     hda_initialize();
+    es1371_initialize();
     ac97_initialize();
 
     if (sb16_reset())
@@ -144,6 +177,13 @@ int audio_initialize(void)
         return GOROS_OK;
     }
 
+    if (es1371_is_present())
+    {
+        audio_ready = 1;
+        log_info("Ensoniq ES1371 ses cikisi etkin (VMware uyumlu)");
+        return GOROS_OK;
+    }
+
     if (ac97_is_present())
     {
         audio_ready = 1;
@@ -153,7 +193,7 @@ int audio_initialize(void)
 
     /* PC speaker remains available for diagnostic beeps. */
     audio_ready = 1;
-    log_warn("Sound Blaster 16 / AC'97 bulunamadi; yalnizca PC speaker etkin");
+    log_warn("Sound Blaster 16 / ES1371 / AC'97 bulunamadi; yalnizca PC speaker etkin");
     return GOROS_OK;
 }
 
@@ -162,12 +202,27 @@ int audio_is_initialized(void)
     return audio_ready;
 }
 
+const char* audio_get_backend_name(void)
+{
+    return audio_backend_name();
+}
+
+static void audio_apply_hw_volume(void)
+{
+    if (sb16_ready)
+        sb16_apply_volume();
+    if (es1371_is_present())
+        es1371_set_volume(audio_volume);
+    if (ac97_is_present())
+        ac97_set_volume(audio_volume);
+}
+
 void audio_set_volume(uint8_t volume)
 {
     if (volume > 100) volume = 100;
     audio_volume = volume;
     if (volume != 0) audio_saved_volume = volume;
-    if (sb16_ready) sb16_apply_volume();
+    audio_apply_hw_volume();
 }
 
 uint8_t audio_get_volume(void)
@@ -186,7 +241,7 @@ void audio_set_muted(int muted)
     {
         audio_volume = audio_saved_volume ? audio_saved_volume : 100;
     }
-    if (sb16_ready) sb16_apply_volume();
+    audio_apply_hw_volume();
 }
 
 int audio_is_muted(void)
@@ -216,6 +271,8 @@ void audio_stop(void)
         outb(DMA1_MASK, 0x05);
         sb16_write(0xD0); /* Halt DMA 8-bit operation */
     }
+    if (es1371_is_present())
+        es1371_stop();
     uint8_t value = inb(0x61);
     outb(0x61, (uint8_t)(value & (uint8_t)~0x03U));
 }
@@ -353,9 +410,9 @@ int audio_play_boot_wav(void)
         log_warn("assets/gorosboot.wav ELF'e gomulmemis; acilis sesi atlandi");
         return GOROS_ERR_NOT_FOUND;
     }
-    if (!sb16_ready && !ac97_is_present())
+    if (!audio_has_pcm_device())
     {
-        log_warn("Acilis WAV'i icin Sound Blaster 16 veya AC'97 yok; ses atlandi");
+        log_warn("Acilis WAV'i icin ses denetleyicisi yok; ses atlandi");
         return GOROS_ERR_UNSUPPORTED;
     }
 
@@ -404,12 +461,10 @@ int audio_play_boot_wav(void)
         audio_dma_buffer[out] = (uint8_t)scaled;
     }
 
-    int result = sb16_ready
-                     ? sb16_play_pcm(audio_dma_buffer, (uint32_t)output_frames)
-                     : ac97_play_u8_mono(audio_dma_buffer, (uint32_t)output_frames, AUDIO_OUTPUT_RATE);
+    int result = audio_play_buffer(audio_dma_buffer, (uint32_t)output_frames, AUDIO_OUTPUT_RATE);
     if (result == GOROS_OK)
         log_info("GOROS acilis sesi baslatildi (%s): %u Hz, %u ornek",
-                 sb16_ready ? "SB16" : "AC'97", AUDIO_OUTPUT_RATE, (uint32_t)output_frames);
+                 audio_backend_name(), AUDIO_OUTPUT_RATE, (uint32_t)output_frames);
     else
         log_warn("GOROS acilis sesi baslatilamadi (sonuc=%d)", result);
     return result;
@@ -460,15 +515,13 @@ static int audio_play_next_wav_chunk(void)
     if (wav_chunk_dur_ms < 20ULL) wav_chunk_dur_ms = 20ULL;
 
     if (sb16_ready)
-    {
         sb16_apply_volume();
-        return sb16_play_pcm(audio_dma_buffer, chunk);
-    }
-    return ac97_play_u8_mono(audio_dma_buffer, chunk, AUDIO_OUTPUT_RATE);
+    return audio_play_buffer(audio_dma_buffer, chunk, AUDIO_OUTPUT_RATE);
 }
 
 void audio_tick(void)
 {
+    es1371_tick();
     if (!wav_stream_active) return;
     if (wav_stream_out_pos >= wav_stream_out_total)
     {
@@ -484,7 +537,7 @@ int audio_play_wav_memory(const uint8_t* wav, size_t length)
 {
     if (wav == NULL || length < 12)
         return GOROS_ERR_INVALID;
-    if (!sb16_ready && !ac97_is_present())
+    if (!audio_has_pcm_device())
         return GOROS_ERR_UNSUPPORTED;
 
     uint16_t channels, bits;
@@ -557,7 +610,7 @@ int audio_play_notification(void)
     if (!audio_ready || audio_volume == 0)
         return GOROS_OK;
 
-    if (!sb16_ready && !ac97_is_present())
+    if (!audio_has_pcm_device())
     {
         audio_beep(659, 65);
         audio_beep(988, 110);
@@ -591,9 +644,7 @@ int audio_play_notification(void)
         audio_dma_buffer[i] = synth_to_u8(s, audio_volume);
     }
 
-    return sb16_ready
-               ? sb16_play_pcm(audio_dma_buffer, total)
-               : ac97_play_u8_mono(audio_dma_buffer, total, AUDIO_OUTPUT_RATE);
+    return audio_play_buffer(audio_dma_buffer, total, AUDIO_OUTPUT_RATE);
 }
 
 /* Distinct low double-tone error alert (soft G3/A3 chord pulses). */
@@ -602,7 +653,7 @@ int audio_play_error(void)
     if (!audio_ready || audio_volume == 0)
         return GOROS_OK;
 
-    if (!sb16_ready && !ac97_is_present())
+    if (!audio_has_pcm_device())
     {
         audio_beep(220, 90);
         audio_beep(165, 130);
@@ -636,7 +687,87 @@ int audio_play_error(void)
         audio_dma_buffer[i] = synth_to_u8(s, audio_volume);
     }
 
-    return sb16_ready
-               ? sb16_play_pcm(audio_dma_buffer, total)
-               : ac97_play_u8_mono(audio_dma_buffer, total, AUDIO_OUTPUT_RATE);
+    return audio_play_buffer(audio_dma_buffer, total, AUDIO_OUTPUT_RATE);
+}
+
+/* Windows-style ascending 3-note USB device connected chime (C5 -> E5 -> G5). */
+int audio_play_usb_connect(void)
+{
+    if (!audio_ready || audio_volume == 0)
+        return GOROS_OK;
+
+    if (!audio_has_pcm_device())
+    {
+        audio_beep(523, 55);
+        audio_beep(659, 55);
+        audio_beep(784, 90);
+        return GOROS_OK;
+    }
+
+    const uint32_t n1 = 770U;   /* ~70 ms */
+    const uint32_t n2 = 770U;   /* ~70 ms */
+    const uint32_t n3 = 1650U;  /* ~150 ms */
+    const uint32_t gap = 160U;  /* ~15 ms */
+    const uint32_t total = n1 + gap + n2 + gap + n3;
+
+    const uint32_t p1 = AUDIO_OUTPUT_RATE / 523U;
+    const uint32_t p2 = AUDIO_OUTPUT_RATE / 659U;
+    const uint32_t p3 = AUDIO_OUTPUT_RATE / 784U;
+
+    for (uint32_t i = 0; i < total; i++)
+    {
+        int32_t s = 0;
+        if (i < n1)
+            s = synth_env_sample(synth_triangle(i, p1), i, n1, 60U, 1U);
+        else if (i >= n1 + gap && i < n1 + gap + n2)
+        {
+            uint32_t j = i - (n1 + gap);
+            s = synth_env_sample(synth_triangle(j, p2), j, n2, 60U, 1U);
+        }
+        else if (i >= n1 + gap + n2 + gap)
+        {
+            uint32_t j = i - (n1 + gap + n2 + gap);
+            s = synth_env_sample(synth_triangle(j, p3), j, n3, 60U, 1U);
+        }
+        audio_dma_buffer[i] = synth_to_u8(s, audio_volume);
+    }
+
+    return audio_play_buffer(audio_dma_buffer, total, AUDIO_OUTPUT_RATE);
+}
+
+/* Descending 2-note USB device disconnected chime (G5 -> C5). */
+int audio_play_usb_disconnect(void)
+{
+    if (!audio_ready || audio_volume == 0)
+        return GOROS_OK;
+
+    if (!audio_has_pcm_device())
+    {
+        audio_beep(784, 65);
+        audio_beep(523, 110);
+        return GOROS_OK;
+    }
+
+    const uint32_t n1 = 880U;   /* ~80 ms */
+    const uint32_t n2 = 1540U;  /* ~140 ms */
+    const uint32_t gap = 180U;  /* ~16 ms */
+    const uint32_t total = n1 + gap + n2;
+
+    const uint32_t p1 = AUDIO_OUTPUT_RATE / 784U;
+    const uint32_t p2 = AUDIO_OUTPUT_RATE / 523U;
+
+    for (uint32_t i = 0; i < total; i++)
+    {
+        int32_t s = 0;
+        if (i < n1)
+            s = synth_env_sample(synth_triangle(i, p1), i, n1, 60U, 1U);
+        else if (i >= n1 + gap)
+        {
+            uint32_t j = i - (n1 + gap);
+            s = synth_env_sample(synth_triangle(j, p2), j, n2, 60U, 1U);
+        }
+        audio_dma_buffer[i] = synth_to_u8(s, audio_volume);
+    }
+
+    return audio_play_buffer(audio_dma_buffer, total, AUDIO_OUTPUT_RATE);
 }

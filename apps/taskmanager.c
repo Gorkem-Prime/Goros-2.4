@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "net.h"
+#include "usb.h"
 
 /* GOROS 2.4 Gorev Yoneticisi (Windows 10 tarzi) */
 
@@ -37,6 +38,13 @@ typedef struct
     int sample_counter;
     uint64_t last_tick;
     uint32_t last_ctx;
+    uint64_t last_net_bytes;
+    uint32_t last_net_kbps;
+
+    int selected_kind;       /* 0=none, 1=window/app, 2=process */
+    uint32_t selected_win_id;
+    uint32_t selected_pid;
+    char status_msg[64];
 
     uint8_t cpu_hist[TM_HISTORY_LEN];
     uint8_t mem_hist[TM_HISTORY_LEN];
@@ -69,6 +77,7 @@ static void tm_push_sample(uint8_t* arr, uint8_t val)
 static void tm_sample_metrics(taskmanager_state_t* st)
 {
     uint64_t now = scheduler_get_ticks();
+    uint64_t dt_ms = (st->last_tick != 0 && now > st->last_tick) ? (now - st->last_tick) : 250;
     if (st->last_tick != 0 && now - st->last_tick < 250)
         return;
 
@@ -91,7 +100,30 @@ static void tm_sample_metrics(taskmanager_state_t* st)
     if (mem_pct > 100) mem_pct = 100;
 
     uint8_t disk_pct = ata_is_present() ? (uint8_t)((dctx / 4U) % 18U) : 0;
-    uint8_t net_pct = net_is_link_up() ? (uint8_t)((dctx / 6U) % 12U) : 0;
+
+    /* Gercek ag trafigi (rx_bytes + tx_bytes delta) */
+    uint8_t net_pct = 0;
+    uint32_t net_kbps = 0;
+    const net_device_t* nd = net_get_device();
+    if (nd != NULL && nd->present && net_is_link_up())
+    {
+        uint64_t cur_bytes = nd->rx_bytes + nd->tx_bytes;
+        if (st->last_net_bytes != 0 && cur_bytes >= st->last_net_bytes && dt_ms > 0)
+        {
+            uint64_t dbytes = cur_bytes - st->last_net_bytes;
+            net_kbps = (uint32_t)((dbytes * 8ULL) / dt_ms); /* Kbps approx */
+            uint64_t pct = (net_kbps + 9U) / 10U;
+            if (net_kbps > 0 && pct == 0) pct = 1;
+            if (pct > 100) pct = 100;
+            net_pct = (uint8_t)pct;
+        }
+        st->last_net_bytes = cur_bytes;
+    }
+    else
+    {
+        st->last_net_bytes = 0;
+    }
+    st->last_net_kbps = net_kbps;
 
     tm_push_sample(st->cpu_hist, cpu_pct);
     tm_push_sample(st->mem_hist, mem_pct);
@@ -150,6 +182,52 @@ static void tm_draw_perf_card(int32_t x, int32_t y, uint32_t w, uint32_t h,
         graphics_draw_rect(x, y, w, h, 0xFFCCE4F7);
 }
 
+static void tm_cpuid(uint32_t leaf, uint32_t* eax, uint32_t* ebx, uint32_t* ecx, uint32_t* edx)
+{
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(0));
+}
+
+static void tm_get_cpu_brand(char* out, size_t out_size, uint32_t* out_cores)
+{
+    if (out_size < 49)
+        return;
+
+    uint32_t eax, ebx, ecx, edx;
+    tm_cpuid(0x80000000U, &eax, &ebx, &ecx, &edx);
+    if (eax >= 0x80000004U)
+    {
+        uint32_t regs[12];
+        tm_cpuid(0x80000002U, &regs[0], &regs[1], &regs[2], &regs[3]);
+        tm_cpuid(0x80000003U, &regs[4], &regs[5], &regs[6], &regs[7]);
+        tm_cpuid(0x80000004U, &regs[8], &regs[9], &regs[10], &regs[11]);
+        char raw[49];
+        memcpy(raw, regs, 48);
+        raw[48] = '\0';
+        const char* p = raw;
+        while (*p == ' ') p++;
+        strncpy(out, p, out_size - 1);
+        out[out_size - 1] = '\0';
+    }
+    else
+    {
+        tm_cpuid(0, &eax, &ebx, &ecx, &edx);
+        char vendor[13];
+        memcpy(vendor, &ebx, 4);
+        memcpy(vendor + 4, &edx, 4);
+        memcpy(vendor + 8, &ecx, 4);
+        vendor[12] = '\0';
+        strncpy(out, vendor, out_size - 1);
+        out[out_size - 1] = '\0';
+    }
+
+    tm_cpuid(1, &eax, &ebx, &ecx, &edx);
+    uint32_t logical = (ebx >> 16) & 0xFFU;
+    if (out_cores != NULL)
+        *out_cores = (logical > 0) ? logical : 1U;
+}
+
 static void tm_draw_performance_tab(taskmanager_state_t* st, int32_t ox, int32_t by,
                                     uint32_t w, uint32_t bh)
 {
@@ -162,14 +240,27 @@ static void tm_draw_performance_tab(taskmanager_state_t* st, int32_t ox, int32_t
     uint64_t used_mb = (pmm_get_used_pages() * 4096ULL) / (1024ULL * 1024ULL);
     if (total_mb == 0) total_mb = 512;
 
+    char cpu_brand[64];
+    uint32_t cpu_cores = 1;
+    tm_get_cpu_brand(cpu_brand, sizeof(cpu_brand), &cpu_cores);
+
+    const net_device_t* nd = net_get_device();
+    const framebuffer_info_t* fb = framebuffer_get_info();
+    const usb_controller_info_t* uhci = uhci_get_info();
+    const usb_controller_info_t* xhci = xhci_get_info();
+    uint32_t usb_count = ((uhci && uhci->present) ? uhci->connected_ports : 0) +
+                         ((xhci && xhci->present) ? xhci->connected_ports : 0);
+
+    uint64_t disk_mb = ata_is_present() ? (((uint64_t)ata_get_sector_count() * 512ULL) / (1024ULL * 1024ULL)) : 0;
+
     char sub_cpu[32], sub_mem[32], sub_disk[32], sub_net[32];
     snprintf(sub_cpu, sizeof(sub_cpu), "%u%%", cur_cpu);
     snprintf(sub_mem, sizeof(sub_mem), "%llu/%llu MB",
              (unsigned long long)used_mb, (unsigned long long)total_mb);
-    snprintf(sub_disk, sizeof(sub_disk), "%%%u", cur_disk);
+    snprintf(sub_disk, sizeof(sub_disk), "%u%%", cur_disk);
     snprintf(sub_net, sizeof(sub_net), net_is_link_up() ? "Connected" : "Disconnected");
 
-    /* Sol kartlar */
+    /* Left selector cards */
     graphics_fill_rect(ox, by, TM_SIDEBAR_W, bh, 0xFFFBFDFE);
     graphics_draw_line(ox + TM_SIDEBAR_W, by, ox + TM_SIDEBAR_W, by + (int32_t)bh, 0xFFDADFE4);
 
@@ -182,37 +273,67 @@ static void tm_draw_performance_tab(taskmanager_state_t* st, int32_t ox, int32_t
     tm_draw_perf_card(ox + 2, by + 162, TM_SIDEBAR_W - 4, 48, st->perf_sel == TM_PERF_NET,
                       "Ethernet", sub_net, st->net_hist, 0xFFB86B27, 0xFFF7E5D4);
 
-    /* Sag ana grafik alani */
+    /* Right main graph area */
     int32_t rx = ox + TM_SIDEBAR_W + 16;
     uint32_t rw = (w > TM_SIDEBAR_W + 32) ? (w - TM_SIDEBAR_W - 32) : 200;
 
+    char spec_buf[80];
     const char* title = "CPU";
-    const char* spec = "GOROS x86_64 Processor";
+    const char* spec = cpu_brand;
     const uint8_t* hist = st->cpu_hist;
     uint32_t lcol = 0xFF117DBB, fcol = 0xFFD8EDF8;
-    if (st->perf_sel == TM_PERF_MEM)  { title = "Memory";       spec = "Fiziksel RAM (PMM)"; hist = st->mem_hist;  lcol = 0xFF8764B8; fcol = 0xFFE9E0F5; }
-    if (st->perf_sel == TM_PERF_DISK) { title = "Disk 0 (C:)"; spec = ata_is_present() ? "IDE/ATA FAT" : "No disk"; hist = st->disk_hist; lcol = 0xFF498205; fcol = 0xFFE1F2D3; }
-    if (st->perf_sel == TM_PERF_NET)  { title = "Ethernet";     spec = "RTL8139 / E1000"; hist = st->net_hist; lcol = 0xFFB86B27; fcol = 0xFFF7E5D4; }
+    if (st->perf_sel == TM_PERF_MEM)
+    {
+        title = "Memory";
+        snprintf(spec_buf, sizeof(spec_buf), "%llu MB Physical RAM", (unsigned long long)total_mb);
+        spec = spec_buf;
+        hist = st->mem_hist; lcol = 0xFF8764B8; fcol = 0xFFE9E0F5;
+    }
+    else if (st->perf_sel == TM_PERF_DISK)
+    {
+        title = "Disk 0 (C:)";
+        if (ata_is_present())
+            snprintf(spec_buf, sizeof(spec_buf), "IDE/ATA (%llu MB)", (unsigned long long)disk_mb);
+        else
+            snprintf(spec_buf, sizeof(spec_buf), "No Disk");
+        spec = spec_buf;
+        hist = st->disk_hist; lcol = 0xFF498205; fcol = 0xFFE1F2D3;
+    }
+    else if (st->perf_sel == TM_PERF_NET)
+    {
+        title = "Ethernet";
+        spec = (nd && nd->name) ? nd->name : "None";
+        hist = st->net_hist; lcol = 0xFFB86B27; fcol = 0xFFF7E5D4;
+    }
 
     graphics_draw_string(rx, by + 10, title, 0xFF111111, 0, 2);
-    graphics_draw_string(rx + (int32_t)rw - (int32_t)(strlen(spec) * 6), by + 16, spec, 0xFF4A5560, 0, 1);
-    graphics_draw_string(rx, by + 34, "% Kullanimi", 0xFF6B747E, 0, 1);
-    graphics_draw_string(rx + (int32_t)rw - 28, by + 34, "%100", 0xFF6B747E, 0, 1);
+    int32_t spec_x = rx + (int32_t)rw - (int32_t)(strlen(spec) * 6);
+    if (spec_x < rx + 120) spec_x = rx + 120;
+    graphics_draw_string(spec_x, by + 16, spec, 0xFF4A5560, 0, 1);
+    graphics_draw_string(rx, by + 34, "% Utilization", 0xFF6B747E, 0, 1);
+    graphics_draw_string(rx + (int32_t)rw - 28, by + 34, "100%", 0xFF6B747E, 0, 1);
 
-    uint32_t gh = (bh > 175) ? (bh - 155) : 100;
+    uint32_t gh = (bh > 195) ? (bh - 175) : 95;
     tm_draw_graph(rx, by + 48, rw, gh, hist, lcol, fcol, 10, 6);
 
     int32_t gy_end = by + 48 + (int32_t)gh;
     graphics_draw_string(rx, gy_end + 4, "60 seconds", 0xFF6B747E, 0, 1);
     graphics_draw_string(rx + (int32_t)rw - 8, gy_end + 4, "0", 0xFF6B747E, 0, 1);
 
-    /* Alt istatistik sutunlari */
-    int32_t sy = gy_end + 22;
+    /* Bottom live hardware & metric columns */
+    int32_t sy = gy_end + 18;
     char v1[48], v2[48], v3[48], v4[48];
     uint64_t up_sec = scheduler_get_ticks() / 1000ULL;
     uint32_t hh = (uint32_t)(up_sec / 3600ULL);
     uint32_t mm = (uint32_t)((up_sec % 3600ULL) / 60ULL);
     uint32_t ss = (uint32_t)(up_sec % 60ULL);
+
+    char gpu_line[64], audio_line[48], usb_line[48];
+    snprintf(gpu_line, sizeof(gpu_line), "GPU:   %s (%ux%u)",
+             framebuffer_get_backend_name(), fb->width, fb->height);
+    snprintf(audio_line, sizeof(audio_line), "Audio: %s (Vol %u%%)",
+             audio_get_backend_name(), audio_get_volume());
+    snprintf(usb_line, sizeof(usb_line), "USB:   %u device(s)", usb_count);
 
     if (st->perf_sel == TM_PERF_CPU)
     {
@@ -220,21 +341,21 @@ static void tm_draw_performance_tab(taskmanager_state_t* st, int32_t ox, int32_t
         snprintf(v2, sizeof(v2), "%u", process_get_count());
         snprintf(v3, sizeof(v3), "%u", thread_get_count());
         snprintf(v4, sizeof(v4), "%02u:%02u:%02u", hh, mm, ss);
-        graphics_draw_string(rx,       sy,      "Kullanim",       0xFF6B747E, 0, 1);
-        graphics_draw_string(rx,       sy + 14, v1,               0xFF111111, 0, 2);
-        graphics_draw_string(rx + 96,  sy,      "Processes",       0xFF6B747E, 0, 1);
-        graphics_draw_string(rx + 96,  sy + 14, v2,               0xFF111111, 0, 2);
-        graphics_draw_string(rx + 188, sy,      "Is parcacigi",   0xFF6B747E, 0, 1);
-        graphics_draw_string(rx + 188, sy + 14, v3,               0xFF111111, 0, 2);
-        graphics_draw_string(rx,       sy + 42, "Up time", 0xFF6B747E, 0, 1);
-        graphics_draw_string(rx,       sy + 56, v4,               0xFF111111, 0, 2);
+        graphics_draw_string(rx,       sy,      "Utilization", 0xFF6B747E, 0, 1);
+        graphics_draw_string(rx,       sy + 13, v1,            0xFF111111, 0, 2);
+        graphics_draw_string(rx + 84,  sy,      "Processes",   0xFF6B747E, 0, 1);
+        graphics_draw_string(rx + 84,  sy + 13, v2,            0xFF111111, 0, 2);
+        graphics_draw_string(rx + 168, sy,      "Threads",     0xFF6B747E, 0, 1);
+        graphics_draw_string(rx + 168, sy + 13, v3,            0xFF111111, 0, 2);
+        graphics_draw_string(rx,       sy + 38, "Up time",     0xFF6B747E, 0, 1);
+        graphics_draw_string(rx,       sy + 51, v4,            0xFF111111, 0, 2);
 
-        char ctx_buf[48];
-        snprintf(ctx_buf, sizeof(ctx_buf), "Context switches: %u", scheduler_get_context_switches());
-        graphics_draw_string(rx + 280, sy + 4,  "Mimari:        x86_64", 0xFF333333, 0, 1);
-        graphics_draw_string(rx + 280, sy + 20, "Cekirdekler:   1",      0xFF333333, 0, 1);
-        graphics_draw_string(rx + 280, sy + 36, "Mod:           Long",   0xFF333333, 0, 1);
-        graphics_draw_string(rx + 280, sy + 52, ctx_buf,                 0xFF333333, 0, 1);
+        char core_line[48];
+        snprintf(core_line, sizeof(core_line), "Cores: %u (x86_64 Long)", cpu_cores);
+        graphics_draw_string(rx + 250, sy,      core_line,  0xFF333333, 0, 1);
+        graphics_draw_string(rx + 250, sy + 15, gpu_line,   0xFF333333, 0, 1);
+        graphics_draw_string(rx + 250, sy + 30, audio_line, 0xFF333333, 0, 1);
+        graphics_draw_string(rx + 250, sy + 45, usb_line,   0xFF333333, 0, 1);
     }
     else if (st->perf_sel == TM_PERF_MEM)
     {
@@ -243,32 +364,95 @@ static void tm_draw_performance_tab(taskmanager_state_t* st, int32_t ox, int32_t
         snprintf(v2, sizeof(v2), "%llu MB", (unsigned long long)free_mb);
         snprintf(v3, sizeof(v3), "%llu KB", (unsigned long long)(heap_get_used_bytes() / 1024ULL));
         snprintf(v4, sizeof(v4), "%llu KB", (unsigned long long)(heap_get_total_bytes() / 1024ULL));
-        graphics_draw_string(rx,       sy,      "Kullanilan RAM", 0xFF6B747E, 0, 1);
-        graphics_draw_string(rx,       sy + 14, v1,               0xFF111111, 0, 2);
-        graphics_draw_string(rx + 150, sy,      "Available RAM",        0xFF6B747E, 0, 1);
-        graphics_draw_string(rx + 150, sy + 14, v2,               0xFF111111, 0, 2);
-        graphics_draw_string(rx,       sy + 44, "Heap kullanilan",0xFF6B747E, 0, 1);
-        graphics_draw_string(rx,       sy + 58, v3,               0xFF111111, 0, 1);
-        graphics_draw_string(rx + 150, sy + 44, "Heap toplam",    0xFF6B747E, 0, 1);
-        graphics_draw_string(rx + 150, sy + 58, v4,               0xFF111111, 0, 1);
+        graphics_draw_string(rx,       sy,      "In use",       0xFF6B747E, 0, 1);
+        graphics_draw_string(rx,       sy + 13, v1,             0xFF111111, 0, 2);
+        graphics_draw_string(rx + 150, sy,      "Available",    0xFF6B747E, 0, 1);
+        graphics_draw_string(rx + 150, sy + 13, v2,             0xFF111111, 0, 2);
+        graphics_draw_string(rx,       sy + 40, "Heap used",    0xFF6B747E, 0, 1);
+        graphics_draw_string(rx,       sy + 54, v3,             0xFF111111, 0, 1);
+        graphics_draw_string(rx + 150, sy + 40, "Heap total",   0xFF6B747E, 0, 1);
+        graphics_draw_string(rx + 150, sy + 54, v4,             0xFF111111, 0, 1);
     }
     else if (st->perf_sel == TM_PERF_DISK)
     {
         graphics_draw_string(rx, sy,      "Status", 0xFF6B747E, 0, 1);
-        graphics_draw_string(rx, sy + 14, ata_is_present() ? "Connected" : "None", 0xFF111111, 0, 2);
-        graphics_draw_string(rx + 140, sy,      "Active time", 0xFF6B747E, 0, 1);
-        snprintf(v1, sizeof(v1), "%%%u", cur_disk);
-        graphics_draw_string(rx + 140, sy + 14, v1, 0xFF111111, 0, 2);
-        graphics_draw_string(rx, sy + 48, "File system: FAT / VFS (C:)", 0xFF333333, 0, 1);
+        graphics_draw_string(rx, sy + 13, ata_is_present() ? "Connected" : "None", 0xFF111111, 0, 2);
+        graphics_draw_string(rx + 150, sy,      "Capacity", 0xFF6B747E, 0, 1);
+        snprintf(v1, sizeof(v1), "%llu MB", (unsigned long long)disk_mb);
+        graphics_draw_string(rx + 150, sy + 13, v1, 0xFF111111, 0, 2);
+        graphics_draw_string(rx, sy + 42, "File system: FAT / VFS (C:)", 0xFF333333, 0, 1);
+        graphics_draw_string(rx, sy + 58, usb_line, 0xFF333333, 0, 1);
     }
     else
     {
+        char ip_line[64], mac_line[64];
+        uint32_t ip = nd ? nd->ip : 0;
+        snprintf(ip_line, sizeof(ip_line), "IPv4: %u.%u.%u.%u  |  %s",
+                 ip & 0xFFU, (ip >> 8) & 0xFFU, (ip >> 16) & 0xFFU, (ip >> 24) & 0xFFU,
+                 (nd && nd->name) ? nd->name : "None");
+        if (nd && nd->present)
+            snprintf(mac_line, sizeof(mac_line), "MAC:  %02X:%02X:%02X:%02X:%02X:%02X",
+                     nd->mac[0], nd->mac[1], nd->mac[2], nd->mac[3], nd->mac[4], nd->mac[5]);
+        else
+            snprintf(mac_line, sizeof(mac_line), "MAC:  --");
+
         graphics_draw_string(rx, sy,      "Connection", 0xFF6B747E, 0, 1);
-        graphics_draw_string(rx, sy + 14, net_is_link_up() ? "Connected" : "Disconnected", 0xFF111111, 0, 2);
-        graphics_draw_string(rx + 140, sy,      "Trafik", 0xFF6B747E, 0, 1);
-        snprintf(v1, sizeof(v1), "%u Kb/sn", (unsigned)cur_net * 8U);
-        graphics_draw_string(rx + 140, sy + 14, v1, 0xFF111111, 0, 2);
-        graphics_draw_string(rx, sy + 48, "IPv4: 10.0.2.15  |  RTL8139 / E1000 Ethernet", 0xFF333333, 0, 1);
+        graphics_draw_string(rx, sy + 13, net_is_link_up() ? "Connected" : "Disconnected", 0xFF111111, 0, 2);
+        graphics_draw_string(rx + 150, sy,      "Throughput", 0xFF6B747E, 0, 1);
+        snprintf(v1, sizeof(v1), "%u Kb/s", (unsigned)st->last_net_kbps);
+        graphics_draw_string(rx + 150, sy + 13, v1, 0xFF111111, 0, 2);
+        graphics_draw_string(rx, sy + 42, ip_line, 0xFF333333, 0, 1);
+        graphics_draw_string(rx, sy + 58, mac_line, 0xFF333333, 0, 1);
+    }
+}
+
+static void tm_end_selected_task(gui_window_t* tm_window, taskmanager_state_t* st)
+{
+    if (st == NULL || st->selected_kind == 0)
+        return;
+
+    if (st->selected_kind == 1)
+    {
+        gui_window_t* target = window_get_by_id(st->selected_win_id);
+        if (target == NULL)
+        {
+            st->selected_kind = 0;
+            snprintf(st->status_msg, sizeof(st->status_msg), "App already closed.");
+            return;
+        }
+        if (target == tm_window)
+        {
+            snprintf(st->status_msg, sizeof(st->status_msg), "Use X to close Task Manager.");
+            return;
+        }
+        char title_copy[40];
+        strncpy(title_copy, target->title, sizeof(title_copy) - 1);
+        title_copy[sizeof(title_copy) - 1] = '\0';
+        window_destroy(target);
+        st->selected_kind = 0;
+        st->selected_win_id = 0;
+        snprintf(st->status_msg, sizeof(st->status_msg), "Ended: %s", title_copy);
+    }
+    else if (st->selected_kind == 2)
+    {
+        uint32_t pid = st->selected_pid;
+        process_t* cur = process_get_current();
+        if (pid == 0 || (cur != NULL && cur->pid == pid))
+        {
+            snprintf(st->status_msg, sizeof(st->status_msg), "Cannot end system process.");
+            return;
+        }
+        process_t* target = process_get_by_pid(pid);
+        if (target == NULL || target->state == PROCESS_STATE_ZOMBIE)
+        {
+            st->selected_kind = 0;
+            snprintf(st->status_msg, sizeof(st->status_msg), "Process already exited.");
+            return;
+        }
+        process_terminate(pid, -1);
+        st->selected_kind = 0;
+        st->selected_pid = 0;
+        snprintf(st->status_msg, sizeof(st->status_msg), "Terminated PID %u", pid);
     }
 }
 
@@ -277,28 +461,70 @@ static void tm_draw_processes_tab(taskmanager_state_t* st, int32_t ox, int32_t b
 {
     graphics_fill_rect(ox, by, w, 22, 0xFFF3F6F9);
     graphics_draw_line(ox, by + 21, ox + (int32_t)w, by + 21, 0xFFD0D7DE);
-    graphics_draw_string(ox + 12,  by + 7, "PID",    0xFF43505E, 0, 1);
-    graphics_draw_string(ox + 68,  by + 7, "Name",     0xFF43505E, 0, 1);
-    graphics_draw_string(ox + 260, by + 7, "Status",  0xFF43505E, 0, 1);
-    graphics_draw_string(ox + 370, by + 7, "Thread", 0xFF43505E, 0, 1);
-    graphics_draw_string(ox + 450, by + 7, "Exit",  0xFF43505E, 0, 1);
+    graphics_draw_string(ox + 12,  by + 7, "ID",      0xFF43505E, 0, 1);
+    graphics_draw_string(ox + 68,  by + 7, "Name",    0xFF43505E, 0, 1);
+    graphics_draw_string(ox + 280, by + 7, "Status",  0xFF43505E, 0, 1);
+    graphics_draw_string(ox + 390, by + 7, "Threads", 0xFF43505E, 0, 1);
+    graphics_draw_string(ox + 470, by + 7, "Type",    0xFF43505E, 0, 1);
 
     int32_t y = by + 24 - st->scroll_y;
+
+    /* Bolum 1: Acik GUI uygulamalari / pencereler */
+    if (y >= by + 22 && y + 18 <= by + (int32_t)bh)
+    {
+        graphics_fill_rect(ox + 4, y, w - 8, 18, 0xFFE8F1F8);
+        graphics_draw_string(ox + 12, y + 5, "Apps (Open Windows)", 0xFF0B5394, 0, 1);
+    }
+    y += 20;
+
+    for (uint32_t i = 0; i < GUI_MAX_WINDOWS; i++)
+    {
+        gui_window_t* win = window_get_by_index(i);
+        if (win == NULL) continue;
+        if (y >= by + 22 && y + 20 <= by + (int32_t)bh)
+        {
+            int selected = (st->selected_kind == 1 && st->selected_win_id == win->id);
+            if (selected)
+                graphics_fill_rect(ox + 4, y, w - 8, 20, 0xFFCCE4F7);
+            char id_b[16];
+            snprintf(id_b, sizeof(id_b), "W%u", win->id);
+            graphics_draw_string(ox + 12,  y + 5, id_b, 0xFF222222, 0, 1);
+            graphics_draw_string(ox + 68,  y + 5, win->title, 0xFF111111, 0, 1);
+            graphics_draw_string(ox + 280, y + 5, win->minimized ? "Minimized" : "Running",
+                                 win->minimized ? 0xFF666666 : 0xFF1F6E43, 0, 1);
+            graphics_draw_string(ox + 390, y + 5, "-", 0xFF555555, 0, 1);
+            graphics_draw_string(ox + 470, y + 5, "App", 0xFF0B5394, 0, 1);
+            graphics_draw_line(ox + 6, y + 20, ox + (int32_t)w - 6, y + 20, 0xFFE8EDF2);
+        }
+        y += 22;
+    }
+
+    /* Bolum 2: Cekirdek ve kullanici surecleri */
+    if (y >= by + 22 && y + 18 <= by + (int32_t)bh)
+    {
+        graphics_fill_rect(ox + 4, y, w - 8, 18, 0xFFF0F2F5);
+        graphics_draw_string(ox + 12, y + 5, "Processes", 0xFF333333, 0, 1);
+    }
+    y += 20;
+
     for (uint32_t i = 0; i < PROCESS_MAX; i++)
     {
         process_t* p = process_get_by_index(i);
         if (p == NULL || p->state == PROCESS_STATE_UNUSED) continue;
         if (y >= by + 22 && y + 20 <= by + (int32_t)bh)
         {
-            char pid_b[16], thr_b[16], ex_b[16];
+            int selected = (st->selected_kind == 2 && st->selected_pid == p->pid);
+            if (selected)
+                graphics_fill_rect(ox + 4, y, w - 8, 20, 0xFFCCE4F7);
+            char pid_b[16], thr_b[16];
             snprintf(pid_b, sizeof(pid_b), "%u", p->pid);
             snprintf(thr_b, sizeof(thr_b), "%u", p->thread_count);
-            snprintf(ex_b,  sizeof(ex_b),  "%d", p->exit_code);
             graphics_draw_string(ox + 12,  y + 5, pid_b, 0xFF222222, 0, 1);
             graphics_draw_string(ox + 68,  y + 5, p->name, 0xFF111111, 0, 1);
-            graphics_draw_string(ox + 260, y + 5, process_state_name(p->state), 0xFF117DBB, 0, 1);
-            graphics_draw_string(ox + 370, y + 5, thr_b, 0xFF333333, 0, 1);
-            graphics_draw_string(ox + 450, y + 5, ex_b, 0xFF555555, 0, 1);
+            graphics_draw_string(ox + 280, y + 5, process_state_name(p->state),
+                                 p->state == PROCESS_STATE_ZOMBIE ? 0xFF8B3A3A : 0xFF117DBB, 0, 1);
+            graphics_draw_string(ox + 390, y + 5, thr_b, 0xFF333333, 0, 1);
+            graphics_draw_string(ox + 470, y + 5, p->pid == 0 ? "System" : "Process", 0xFF555555, 0, 1);
             graphics_draw_line(ox + 6, y + 20, ox + (int32_t)w - 6, y + 20, 0xFFE8EDF2);
         }
         y += 22;
@@ -395,6 +621,9 @@ static void taskmanager_draw(gui_window_t* window)
         {
             gui_window_t* win = window_get_by_index(i);
             if (win == NULL) continue;
+            int selected = (st->selected_kind == 1 && st->selected_win_id == win->id);
+            if (selected)
+                graphics_fill_rect(ox + 12, ry - 3, w - 24, 18, 0xFFCCE4F7);
             graphics_draw_string(ox + 20, ry, win->title, 0xFF117DBB, 0, 1);
             graphics_draw_string(ox + 240, ry, win->minimized ? "Minimized" : "Open", 0xFF444444, 0, 1);
             ry += 20;
@@ -430,7 +659,14 @@ static void taskmanager_draw(gui_window_t* window)
     graphics_fill_rect(ox, bot_y, w, TM_BOTTOMBAR_H, 0xFFF0F0F0);
     graphics_draw_line(ox, bot_y, ox + (int32_t)w, bot_y, 0xFFD9D9D9);
     widgets_draw_button(ox + 10, bot_y + 4, 84, 22, "Refresh", WIDGET_STATE_NORMAL);
-    graphics_draw_string(ox + 108, bot_y + 11, "Resource Monitor (Live)", 0xFF0066CC, 0, 1);
+    graphics_draw_string(ox + 108, bot_y + 11,
+                         st->status_msg[0] ? st->status_msg : "Live (250 ms)",
+                         0xFF0066CC, 0, 1);
+    if (st->active_tab == TM_TAB_PROCESSES || st->active_tab == TM_TAB_APP_HISTORY)
+    {
+        widgets_draw_button(ox + (int32_t)w - 104, bot_y + 4, 94, 22, "End task",
+                            st->selected_kind ? WIDGET_STATE_NORMAL : WIDGET_STATE_DISABLED);
+    }
 }
 
 static void taskmanager_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t buttons)
@@ -438,6 +674,7 @@ static void taskmanager_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_
     if ((buttons & MOUSE_BUTTON_LEFT) == 0) return;
     taskmanager_state_t* st = (taskmanager_state_t*)window->user_data;
     if (st == NULL) return;
+    uint32_t w = window->width;
     uint32_t h = window->height - GUI_TITLEBAR_HEIGHT;
 
     /* Sekme tiklamalari */
@@ -458,9 +695,27 @@ static void taskmanager_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_
         }
     }
 
-    /* Performans sol kart tiklamalari */
     int32_t by = TM_MENUBAR_H + TM_TABBAR_H;
-    if (st->active_tab == TM_TAB_PERFORMANCE && x < TM_SIDEBAR_W && y >= by)
+    int32_t bot_y = (int32_t)h - TM_BOTTOMBAR_H;
+
+    /* Alt bar butonlari */
+    if (widgets_point_in_rect(x, y, 10, bot_y + 4, 84, 22))
+    {
+        st->last_tick = 0;
+        tm_sample_metrics(st);
+        compositor_invalidate();
+        return;
+    }
+    if ((st->active_tab == TM_TAB_PROCESSES || st->active_tab == TM_TAB_APP_HISTORY) &&
+        widgets_point_in_rect(x, y, (int32_t)w - 104, bot_y + 4, 94, 22))
+    {
+        tm_end_selected_task(window, st);
+        compositor_invalidate();
+        return;
+    }
+
+    /* Performans sol kart tiklamalari */
+    if (st->active_tab == TM_TAB_PERFORMANCE && x < TM_SIDEBAR_W && y >= by && y < bot_y)
     {
         if (y >= by + 6   && y < by + 54)  st->perf_sel = TM_PERF_CPU;
         else if (y >= by + 58  && y < by + 106) st->perf_sel = TM_PERF_MEM;
@@ -470,13 +725,61 @@ static void taskmanager_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_
         return;
     }
 
-    /* Alt bar Yenile butonu */
-    int32_t bot_y = (int32_t)h - TM_BOTTOMBAR_H;
-    if (widgets_point_in_rect(x, y, 10, bot_y + 4, 84, 22))
+    /* Processes sekmesinde satir secimi */
+    if (st->active_tab == TM_TAB_PROCESSES && y >= by + 22 && y < bot_y)
     {
-        st->last_tick = 0;
-        tm_sample_metrics(st);
-        compositor_invalidate();
+        int32_t ry = by + 24 - st->scroll_y;
+        ry += 20; /* "Apps (Open Windows)" basligi */
+        for (uint32_t i = 0; i < GUI_MAX_WINDOWS; i++)
+        {
+            gui_window_t* win = window_get_by_index(i);
+            if (win == NULL) continue;
+            if (y >= ry && y < ry + 22)
+            {
+                st->selected_kind = 1;
+                st->selected_win_id = win->id;
+                st->status_msg[0] = '\0';
+                compositor_invalidate();
+                return;
+            }
+            ry += 22;
+        }
+        ry += 20; /* "Processes" basligi */
+        for (uint32_t i = 0; i < PROCESS_MAX; i++)
+        {
+            process_t* p = process_get_by_index(i);
+            if (p == NULL || p->state == PROCESS_STATE_UNUSED) continue;
+            if (y >= ry && y < ry + 22)
+            {
+                st->selected_kind = 2;
+                st->selected_pid = p->pid;
+                st->status_msg[0] = '\0';
+                compositor_invalidate();
+                return;
+            }
+            ry += 22;
+        }
+        return;
+    }
+
+    /* App history sekmesinde satir secimi */
+    if (st->active_tab == TM_TAB_APP_HISTORY && y >= by + 36 && y < bot_y)
+    {
+        int32_t ry = by + 40;
+        for (uint32_t i = 0; i < GUI_MAX_WINDOWS; i++)
+        {
+            gui_window_t* win = window_get_by_index(i);
+            if (win == NULL) continue;
+            if (y >= ry - 3 && y < ry + 17)
+            {
+                st->selected_kind = 1;
+                st->selected_win_id = win->id;
+                st->status_msg[0] = '\0';
+                compositor_invalidate();
+                return;
+            }
+            ry += 20;
+        }
     }
 }
 

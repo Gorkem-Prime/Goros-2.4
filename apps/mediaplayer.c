@@ -382,12 +382,16 @@ static void mp_mouse(gui_window_t* window, int32_t x, int32_t y, uint8_t buttons
         else if (x >= 130 && x <= 192)
         {
             uint8_t v = audio_get_volume();
-            audio_set_volume(v >= 10 ? (uint8_t)(v - 10) : 0);
+            uint8_t nv = v >= 10 ? (uint8_t)(v - 10) : 0;
+            audio_set_volume(nv);
+            if (nv > 0) audio_play_notification();
         }
         else if (x >= 200 && x <= 262)
         {
             uint8_t v = audio_get_volume();
-            audio_set_volume(v <= 90 ? (uint8_t)(v + 10) : 100);
+            uint8_t nv = v <= 90 ? (uint8_t)(v + 10) : 100;
+            audio_set_volume(nv);
+            if (nv > 0) audio_play_notification();
         }
         compositor_invalidate();
     }

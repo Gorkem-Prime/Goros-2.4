@@ -76,6 +76,23 @@ void ac97_set_sample_rate(uint16_t rate)
     outw((uint16_t)(ac97_nam + 0x2C), rate);
 }
 
+void ac97_set_volume(uint8_t volume)
+{
+    if (!ac97_present)
+        return;
+    if (volume > 100) volume = 100;
+    if (volume == 0)
+    {
+        outw((uint16_t)(ac97_nam + AC97_NAM_MASTER_VOL), 0x8000U);
+        outw((uint16_t)(ac97_nam + AC97_NAM_PCM_VOL), 0x8000U);
+        return;
+    }
+    uint16_t att = (uint16_t)(((100U - (uint32_t)volume) * 31U) / 100U);
+    uint16_t reg = (uint16_t)((att << 8) | att);
+    outw((uint16_t)(ac97_nam + AC97_NAM_MASTER_VOL), reg);
+    outw((uint16_t)(ac97_nam + AC97_NAM_PCM_VOL), reg);
+}
+
 int ac97_play_pcm16(const int16_t* samples, uint32_t sample_count)
 {
     if (!ac97_present || samples == NULL || sample_count == 0)

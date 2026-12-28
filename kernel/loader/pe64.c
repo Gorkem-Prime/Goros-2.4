@@ -935,8 +935,15 @@ int pe64_load_from_vfs(const char* path, pe64_image_info_t* out_info)
 
 int pe64_exec(const char* path, int* out_exit_code)
 {
+    return pe64_exec_args(path, path, out_exit_code);
+}
+
+int pe64_exec_args(const char* path, const char* cmdline, int* out_exit_code)
+{
     if (path == NULL || path[0] == '\0')
         return GOROS_ERR_INVALID;
+    if (cmdline == NULL || cmdline[0] == '\0')
+        cmdline = path;
 
     size_t file_size = 0;
     char resolved[256];
@@ -963,7 +970,7 @@ int pe64_exec(const char* path, int* out_exit_code)
     uint64_t win32_heap_base = meta_base + 0x2000ULL;
     uint64_t win32_heap_size = WIN32_HEAP_SIZE - 0x2000ULL;
 
-    win32_runtime_init(peb, teb, path, win32_heap_base, win32_heap_size);
+    win32_runtime_init(peb, teb, cmdline, win32_heap_base, win32_heap_size);
     log_info("pe64: win32 calisma zamani hazir (heap=0x%llx size=0x%llx)",
              (unsigned long long)win32_heap_base, (unsigned long long)win32_heap_size);
 
@@ -1008,18 +1015,30 @@ int pe64_exec(const char* path, int* out_exit_code)
 
     pe64_entry_fn entry_fn = (pe64_entry_fn)(uintptr_t)main_mod->entry;
     __asm__ volatile(
+        "pushq %%rbx\n\t"
+        "pushq %%rbp\n\t"
+        "pushq %%r12\n\t"
+        "pushq %%r13\n\t"
+        "pushq %%r14\n\t"
+        "pushq %%r15\n\t"
         "movq %%rsp, %0\n\t"
         "leaq 1f(%%rip), %%rax\n\t"
         "movq %%rax, %1\n\t"
         "andq $-16, %%rsp\n\t"
         "subq $32, %%rsp\n\t"
         "call *%2\n\t"
-        "movq %0, %%rsp\n\t"
         "movl %%eax, %3\n\t"
         "1:\n\t"
+        "movq %0, %%rsp\n\t"
+        "popq %%r15\n\t"
+        "popq %%r14\n\t"
+        "popq %%r13\n\t"
+        "popq %%r12\n\t"
+        "popq %%rbp\n\t"
+        "popq %%rbx\n\t"
         : "=m"(pe_saved_rsp), "=m"(pe_saved_rip), "+r"(entry_fn), "=m"(pe_exit_code)
         :
-        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "memory"
+        : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory"
     );
 
     pe_running = 0;

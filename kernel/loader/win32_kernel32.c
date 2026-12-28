@@ -748,6 +748,22 @@ static BOOL MSABI k32_ReadFile(HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfByt
     return TRUE;
 }
 
+static void (*g_w32_stdout_hook)(char ch, void* ctx) = NULL;
+static void*  g_w32_stdout_ctx = NULL;
+
+void win32_set_stdout_hook(void (*hook)(char ch, void* ctx), void* ctx)
+{
+    g_w32_stdout_hook = hook;
+    g_w32_stdout_ctx = ctx;
+}
+
+void win32_stdout_emit_char(char ch)
+{
+    if (g_w32_stdout_hook != NULL)
+        g_w32_stdout_hook(ch, g_w32_stdout_ctx);
+    graphics_console_putc(ch);
+}
+
 static BOOL MSABI k32_WriteFile(HANDLE hFile, LPCVOID lpBuffer, DWORD nNumberOfBytesToWrite,
                                 LPDWORD lpNumberOfBytesWritten, void* lpOverlapped)
 {
@@ -758,7 +774,7 @@ static BOOL MSABI k32_WriteFile(HANDLE hFile, LPCVOID lpBuffer, DWORD nNumberOfB
     {
         const char* s = (const char*)lpBuffer;
         for (DWORD i = 0; i < nNumberOfBytesToWrite; i++)
-            graphics_console_putc(s[i]);
+            win32_stdout_emit_char(s[i]);
         if (lpNumberOfBytesWritten != NULL) *lpNumberOfBytesWritten = nNumberOfBytesToWrite;
         return TRUE;
     }

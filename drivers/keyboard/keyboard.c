@@ -147,17 +147,8 @@ static char translate_extended_key(uint8_t code)
     }
 }
 
-static void keyboard_irq_handler(interrupt_frame_t* frame)
+void keyboard_process_scancode(uint8_t scancode)
 {
-    GOROS_UNUSED(frame);
-
-    /* PS/2 durum baytini kontrol et: AUX (bit 5) fareye aittir, calmadan cik. */
-    uint8_t status = inb(KEYBOARD_STATUS_PORT);
-    if ((status & 0x01U) == 0 || (status & 0x20U) != 0)
-        return;
-
-    uint8_t scancode = inb(KEYBOARD_DATA_PORT);
-
     if (scancode == 0xE0)
     {
         extended_prefix = 1;
@@ -229,6 +220,34 @@ static void keyboard_irq_handler(interrupt_frame_t* frame)
         keyboard_callback(&event);
 }
 
+static void keyboard_irq_handler(interrupt_frame_t* frame)
+{
+    GOROS_UNUSED(frame);
+
+    /* PS/2 durum baytini kontrol et: AUX (bit 5) fareye aittir, calmadan cik. */
+    for (uint32_t i = 0; i < 12; i++)
+    {
+        uint8_t status = inb(KEYBOARD_STATUS_PORT);
+        if ((status & 0x01U) == 0 || (status & 0x20U) != 0)
+            break;
+        keyboard_process_scancode(inb(KEYBOARD_DATA_PORT));
+    }
+}
+
+void keyboard_poll(void)
+{
+    uint64_t flags = read_rflags();
+    cli();
+    for (uint32_t i = 0; i < 16; i++)
+    {
+        uint8_t status = inb(KEYBOARD_STATUS_PORT);
+        if ((status & 0x01U) == 0 || (status & 0x20U) != 0)
+            break;
+        keyboard_process_scancode(inb(KEYBOARD_DATA_PORT));
+    }
+    if (flags & (1ULL << 9)) sti();
+}
+
 int keyboard_initialize(void)
 {
     memset(event_queue, 0, sizeof(event_queue));
@@ -251,6 +270,7 @@ int keyboard_initialize(void)
     extended_prefix = 0;
 
     interrupts_register_handler(IRQ_KEYBOARD_VECTOR, keyboard_irq_handler);
+    outb(0x21, (uint8_t)(inb(0x21) & ~0x02U));
     return GOROS_OK;
 }
 
