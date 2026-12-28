@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "net.h"
+#include "wifi.h"
 #include "pe64.h"
 
 /* Windows 7 esintili baslat dugmesi, acik uygulamalar ve sistem tepsisi. */
@@ -12,22 +13,6 @@
 #define NET_POPUP_W          280
 #define NET_POPUP_H          250
 
-typedef struct
-{
-    const char* ssid;
-    int         secured;
-    const char* key;
-} taskbar_network_t;
-
-static const taskbar_network_t net_list[] =
-{
-    { "QEMU Ethernet", 0, "" },
-    { "GOROS-Home-5G", 1, "goros123" },
-    { "FiberNet-2.4G", 1, "12345678" },
-    { "Guest-WiFi",    0, "" }
-};
-#define NET_LIST_COUNT GOROS_ARRAY_SIZE(net_list)
-
 static int start_menu_open = 0;
 static char start_search[32] = "";
 static int start_search_selected = 0;
@@ -36,10 +21,6 @@ static int hidden_popup_open = 0;
 static int clock_popup_open = 0;
 static int network_popup_open = 0;
 static int net_connected = 0;
-static int net_active_index = -1;
-static int net_selected_index = 0;
-static int net_password_focused = 0;
-static char net_password[32] = "";
 static char net_status_msg[48] = "";
 static uint8_t volume_last_nonzero = 75;
 static uint64_t last_clock_poll = 0;
@@ -48,38 +29,16 @@ static char taskbar_date_text[12] = "--.--.----";
 
 static void taskbar_network_connect_selected(void)
 {
-    if (net_selected_index < 0 || net_selected_index >= (int)NET_LIST_COUNT)
-        return;
-
-    const taskbar_network_t* target = &net_list[net_selected_index];
-    if (target->secured)
-    {
-        if (net_password[0] == '\0')
-        {
-            strncpy(net_status_msg, "Enter password.", sizeof(net_status_msg) - 1);
-            return;
-        }
-        if (strcmp(net_password, target->key) != 0)
-        {
-            strncpy(net_status_msg, "Wrong password!", sizeof(net_status_msg) - 1);
-            return;
-        }
-    }
-
     const net_device_t* dev = net_get_device();
     if (dev == NULL || !dev->present)
     {
         net_connected = 0;
-        net_active_index = -1;
-        strncpy(net_status_msg, "No network card!", sizeof(net_status_msg) - 1);
+        strncpy(net_status_msg, "No Ethernet adapter.", sizeof(net_status_msg) - 1);
         return;
     }
     net_set_link_up(1);
     net_connected = net_is_link_up();
-    net_active_index = net_connected ? net_selected_index : -1;
-    net_password_focused = 0;
-    net_password[0] = '\0';
-    strncpy(net_status_msg, net_connected ? "Connected!" : "Connection failed.", sizeof(net_status_msg) - 1);
+    strncpy(net_status_msg, net_connected ? "Ethernet connected." : "Connection failed.", sizeof(net_status_msg) - 1);
 }
 
 typedef struct
@@ -257,14 +216,157 @@ static int32_t taskbar_volume_popup_y(void)
     return (int32_t)graphics_height() - GUI_TASKBAR_HEIGHT - 116;
 }
 
-static int32_t taskbar_hidden_popup_x(void)
+#define TRAY_ITEM_MAX    24
+#define TRAY_POPUP_W     268
+#define TRAY_ROW_H       30
+#define TRAY_HEADER_H    28
+
+typedef enum
 {
-    return (int32_t)graphics_width() - 294;
+    TRAY_ITEM_WINDOW = 0,
+    TRAY_ITEM_PROCESS,
+    TRAY_ITEM_NET,
+    TRAY_ITEM_AUDIO,
+    TRAY_ITEM_USB
+} taskbar_tray_kind_t;
+
+typedef struct
+{
+    taskbar_tray_kind_t kind;
+    char title[36];
+    char detail[24];
+    uint32_t accent;
+    uint32_t ref_id;   /* window index or PID or USB count */
+    int active;
+} taskbar_tray_item_t;
+
+static int taskbar_collect_running_items(taskbar_tray_item_t* out, int max_out)
+{
+    int count = 0;
+
+    /* 1. Acik gercek GUI pencereleri */
+    for (uint32_t i = 0; i < GUI_MAX_WINDOWS && count < max_out; i++)
+    {
+        gui_window_t* w = window_get_by_index(i);
+        if (w == NULL || !w->visible)
+            continue;
+        taskbar_tray_item_t* it = &out[count++];
+        memset(it, 0, sizeof(*it));
+        it->kind = TRAY_ITEM_WINDOW;
+        it->ref_id = i;
+        it->active = (w->focused && !w->minimized) ? 1 : 0;
+        it->accent = it->active ? 0xFF60CDFFU : 0xFF93C5FDU;
+        strncpy(it->title, (w->title[0] != '\0') ? w->title : "Window", sizeof(it->title) - 1);
+        if (w->minimized)
+            strncpy(it->detail, "Minimized", sizeof(it->detail) - 1);
+        else if (w->focused)
+            strncpy(it->detail, "Active", sizeof(it->detail) - 1);
+        else
+            strncpy(it->detail, "Running", sizeof(it->detail) - 1);
+    }
+
+    /* 2. Gercek calisan cekirdek surecleri */
+    for (uint32_t i = 0; i < PROCESS_MAX && count < max_out; i++)
+    {
+        process_t* p = process_get_by_index(i);
+        if (p == NULL || p->state == PROCESS_STATE_UNUSED)
+            continue;
+        taskbar_tray_item_t* it = &out[count++];
+        memset(it, 0, sizeof(*it));
+        it->kind = TRAY_ITEM_PROCESS;
+        it->ref_id = p->pid;
+        it->active = (p->state == PROCESS_STATE_RUNNING) ? 1 : 0;
+        it->accent = (p->state == PROCESS_STATE_ZOMBIE) ? 0xFFE57373U : 0xFF4ADE80U;
+        strncpy(it->title, (p->name[0] != '\0') ? p->name : "process", sizeof(it->title) - 1);
+        snprintf(it->detail, sizeof(it->detail), "PID %u", p->pid);
+    }
+
+    /* 3. Gercek donanim / sistem tepsi ogeleri */
+    const net_device_t* nd = net_get_device();
+    if (nd != NULL && nd->present && count < max_out)
+    {
+        int link_up = net_is_link_up();
+        taskbar_tray_item_t* it = &out[count++];
+        memset(it, 0, sizeof(*it));
+        it->kind = TRAY_ITEM_NET;
+        it->active = link_up;
+        it->accent = link_up ? 0xFF34D399U : 0xFFFBBF24U;
+        strncpy(it->title, nd->name ? nd->name : "Ethernet", sizeof(it->title) - 1);
+        strncpy(it->detail, link_up ? "Connected" : "Offline", sizeof(it->detail) - 1);
+    }
+
+    if (count < max_out)
+    {
+        uint8_t vol = audio_get_volume();
+        taskbar_tray_item_t* it = &out[count++];
+        memset(it, 0, sizeof(*it));
+        it->kind = TRAY_ITEM_AUDIO;
+        it->active = (vol > 0) ? 1 : 0;
+        it->accent = (vol > 0) ? 0xFFFF9F43U : 0xFF94A3B8U;
+        strncpy(it->title, "Audio (SB16)", sizeof(it->title) - 1);
+        if (vol == 0)
+            strncpy(it->detail, "Muted", sizeof(it->detail) - 1);
+        else
+            snprintf(it->detail, sizeof(it->detail), "Vol %u%%", (unsigned)vol);
+    }
+
+    {
+        extern const void* uhci_get_info(void);
+        extern const void* xhci_get_info(void);
+        typedef struct
+        {
+            int type;
+            const char* name;
+            int present;
+            uint32_t base_addr;
+            uint64_t mmio_base;
+            uint8_t irq;
+            uint8_t port_count;
+            uint8_t connected_ports;
+        } tb_usb_chk_t;
+        const tb_usb_chk_t* u = (const tb_usb_chk_t*)uhci_get_info();
+        const tb_usb_chk_t* x = (const tb_usb_chk_t*)xhci_get_info();
+        uint32_t usb_cnt = 0;
+        if (u != NULL && u->present) usb_cnt += u->connected_ports;
+        if (x != NULL && x->present) usb_cnt += x->connected_ports;
+        if (usb_cnt > 0 && count < max_out)
+        {
+            taskbar_tray_item_t* it = &out[count++];
+            memset(it, 0, sizeof(*it));
+            it->kind = TRAY_ITEM_USB;
+            it->ref_id = usb_cnt;
+            it->active = 1;
+            it->accent = 0xFFA78BFAU;
+            strncpy(it->title, "USB Devices", sizeof(it->title) - 1);
+            snprintf(it->detail, sizeof(it->detail), "%u connected", usb_cnt);
+        }
+    }
+
+    return count;
 }
 
-static int32_t taskbar_hidden_popup_y(void)
+static int32_t taskbar_hidden_popup_h(int item_count)
 {
-    return (int32_t)graphics_height() - GUI_TASKBAR_HEIGHT - 104;
+    int visible = (item_count > 0) ? item_count : 1;
+    if (visible > 10) visible = 10;
+    return TRAY_HEADER_H + visible * TRAY_ROW_H + 10;
+}
+
+static int32_t taskbar_hidden_popup_x(void)
+{
+    int32_t x = (int32_t)graphics_width() - 216 - TRAY_POPUP_W / 2 + 14;
+    if (x + TRAY_POPUP_W > (int32_t)graphics_width() - 8)
+        x = (int32_t)graphics_width() - TRAY_POPUP_W - 8;
+    if (x < 8) x = 8;
+    return x;
+}
+
+static int32_t taskbar_hidden_popup_y(int item_count)
+{
+    int32_t h = taskbar_hidden_popup_h(item_count);
+    int32_t y = (int32_t)graphics_height() - GUI_TASKBAR_HEIGHT - h - 6;
+    if (y < 8) y = 8;
+    return y;
 }
 
 static int32_t taskbar_clock_popup_x(void)
@@ -441,16 +543,54 @@ static void taskbar_draw_popups(void)
     }
     else if (hidden_popup_open)
     {
+        taskbar_tray_item_t items[TRAY_ITEM_MAX];
+        int count = taskbar_collect_running_items(items, TRAY_ITEM_MAX);
+        int visible = (count > 10) ? 10 : count;
+        int32_t pw = TRAY_POPUP_W;
+        int32_t ph = taskbar_hidden_popup_h(count);
         int32_t x = taskbar_hidden_popup_x();
-        int32_t y = taskbar_hidden_popup_y();
-        graphics_fill_rect(x + 4, y + 4, 194, 96, 0x66000000U);
-        graphics_fill_rect(x, y, 194, 96, 0xFF242424U);
-        graphics_draw_rect(x, y, 194, 96, 0xFF424242U);
-        for (int row = 0; row < 2; row++)
+        int32_t y = taskbar_hidden_popup_y(count);
+
+        graphics_fill_rect(x + 4, y + 4, (uint32_t)pw, (uint32_t)ph, 0x66000000U);
+        graphics_fill_rect(x, y, (uint32_t)pw, (uint32_t)ph, 0xFF202020U);
+        graphics_draw_rect(x, y, (uint32_t)pw, (uint32_t)ph, 0xFF454545U);
+
+        char hdr[48];
+        snprintf(hdr, sizeof(hdr), "Running (%d)", count);
+        graphics_fill_rect(x + 1, y + 1, (uint32_t)(pw - 2), TRAY_HEADER_H - 2, 0xFF2A2A2AU);
+        graphics_draw_line(x + 1, y + TRAY_HEADER_H - 1, x + pw - 2, y + TRAY_HEADER_H - 1, 0xFF3E3E3EU);
+        graphics_draw_string(x + 12, y + 9, hdr, 0xFFF3F4F6U, 0, 1);
+        graphics_draw_string(x + pw - 62, y + 9, "TaskMgr", 0xFF60CDFFU, 0, 1);
+
+        if (count == 0)
         {
-            for (int col = 0; col < 4; col++)
+            graphics_draw_string(x + 14, y + TRAY_HEADER_H + 12, "No active items.", 0xFF9CA3AFU, 0, 1);
+        }
+        else
+        {
+            for (int i = 0; i < visible; i++)
             {
-                taskbar_draw_hidden_icon_tile(x + 10 + col * 44, y + 10 + row * 40, row * 4 + col);
+                int32_t ry = y + TRAY_HEADER_H + 4 + i * TRAY_ROW_H;
+                uint32_t row_bg = items[i].active ? 0xFF2D333BU : 0xFF252525U;
+                graphics_fill_rect(x + 6, ry, (uint32_t)(pw - 12), TRAY_ROW_H - 3, row_bg);
+                graphics_draw_rect(x + 6, ry, (uint32_t)(pw - 12), TRAY_ROW_H - 3, 0xFF383838U);
+
+                graphics_fill_rect(x + 13, ry + 9, 10, 10, items[i].accent);
+
+                char label[24];
+                taskbar_copy_label(label, sizeof(label), items[i].title, 132);
+                graphics_draw_string(x + 30, ry + 9, label, 0xFFF9FAFBU, 0, 1);
+
+                int32_t dx = x + pw - (items[i].kind == TRAY_ITEM_WINDOW ? 98 : 74);
+                graphics_draw_string(dx, ry + 9, items[i].detail,
+                                     items[i].active ? 0xFF86EFACU : 0xFF9CA3AFU, 0, 1);
+
+                if (items[i].kind == TRAY_ITEM_WINDOW)
+                {
+                    graphics_fill_rect(x + pw - 26, ry + 5, 16, 16, 0xFF3F2A2AU);
+                    graphics_draw_rect(x + pw - 26, ry + 5, 16, 16, 0xFF6B3F3FU);
+                    graphics_draw_string(x + pw - 21, ry + 9, "x", 0xFFFCA5A5U, 0, 1);
+                }
             }
         }
     }
@@ -469,14 +609,23 @@ static void taskbar_draw_popups(void)
     {
         int32_t x = taskbar_network_popup_x();
         int32_t y = taskbar_network_popup_y();
+        const net_device_t* dev = net_get_device();
+        int has_nic = (dev != NULL && dev->present);
+        int link_up = (has_nic && net_is_link_up());
+        net_connected = link_up;
+
         graphics_fill_rect(x + 5, y + 5, NET_POPUP_W, NET_POPUP_H, theme->shadow);
         graphics_fill_rect(x, y, NET_POPUP_W, NET_POPUP_H, 0xFFF1F6FB);
         graphics_draw_rect(x, y, NET_POPUP_W, NET_POPUP_H, 0xFF6D91AE);
 
-        /* Baslik ve aktif baglanti durumu */
-        if (net_connected && net_active_index >= 0 && net_active_index < (int)NET_LIST_COUNT)
+        /* Baslik ve gercek baglanti durumu */
+        if (link_up)
         {
-            graphics_draw_string(x + 12, y + 13, "Connected (10.0.2.15)", 0xFF1F6E43, 0, 1);
+            char ip_label[40];
+            snprintf(ip_label, sizeof(ip_label), "Connected (%u.%u.%u.%u)",
+                     dev->ip & 0xFFU, (dev->ip >> 8) & 0xFFU,
+                     (dev->ip >> 16) & 0xFFU, (dev->ip >> 24) & 0xFFU);
+            graphics_draw_string(x + 12, y + 13, ip_label, 0xFF1F6E43, 0, 1);
             widgets_draw_button(x + 168, y + 10, 98, 22, "Disconnect", WIDGET_STATE_NORMAL);
         }
         else
@@ -485,45 +634,67 @@ static void taskbar_draw_popups(void)
         }
 
         graphics_draw_line(x + 10, y + 38, x + NET_POPUP_W - 10, y + 38, 0xFFCAD8E3);
-        graphics_draw_string(x + 12, y + 42, "Available Networks", 0xFF4A667D, 0, 1);
+        graphics_draw_string(x + 12, y + 46, "Network Connections", 0xFF4A667D, 0, 1);
 
-        for (int i = 0; i < (int)NET_LIST_COUNT; i++)
+        if (has_nic)
         {
-            int32_t row_y = y + 54 + i * 28;
-            int selected = (i == net_selected_index);
-            int active = (net_connected && i == net_active_index);
-            uint32_t row_bg = selected ? 0xFFD0E7F7 : (active ? 0xFFDFF4E8 : 0xFFFFFFFF);
-            graphics_fill_rect(x + 10, row_y, NET_POPUP_W - 20, 26, row_bg);
-            graphics_draw_rect(x + 10, row_y, NET_POPUP_W - 20, 26,
-                               selected ? 0xFF3B82B8 : 0xFFCBD9E4);
-            graphics_draw_string(x + 16, row_y + 9, net_list[i].ssid, 0xFF1F384C, 0, 1);
-            const char* tag = active ? "Connected" : (net_list[i].secured ? "WPA2" : "Open");
-            graphics_draw_string(x + NET_POPUP_W - 58, row_y + 9, tag,
-                                 active ? 0xFF1F6E43 : 0xFF5D768A, 0, 1);
+            uint32_t row_bg = link_up ? 0xFFDFF4E8 : 0xFFFFFFFF;
+            graphics_fill_rect(x + 10, y + 64, NET_POPUP_W - 20, 44, row_bg);
+            graphics_draw_rect(x + 10, y + 64, NET_POPUP_W - 20, 44,
+                               link_up ? 0xFF3A8F5E : 0xFFCBD9E4);
+            graphics_draw_string(x + 16, y + 74, "Ethernet", 0xFF1F384C, 0, 1);
+            graphics_draw_string(x + 16, y + 90,
+                                 dev->name ? dev->name : "Network Adapter",
+                                 0xFF5D768A, 0, 1);
+            graphics_draw_string(x + NET_POPUP_W - 86, y + 80,
+                                 link_up ? "Connected" : "Disconnected",
+                                 link_up ? 0xFF1F6E43 : 0xFF8B3A3A, 0, 1);
+        }
+        else
+        {
+            graphics_fill_rect(x + 10, y + 64, NET_POPUP_W - 20, 44, 0xFFFFFFFF);
+            graphics_draw_rect(x + 10, y + 64, NET_POPUP_W - 20, 44, 0xFFCBD9E4);
+            graphics_draw_string(x + 16, y + 74, "No Ethernet adapter", 0xFF8B3A3A, 0, 1);
+            graphics_draw_string(x + 16, y + 90, "Check VM/PC network card", 0xFF5D768A, 0, 1);
         }
 
-        /* Sifre kutusu (secili ag sifreliyse) */
-        if (net_selected_index >= 0 && net_selected_index < (int)NET_LIST_COUNT &&
-            net_list[net_selected_index].secured)
+        const wifi_driver_t* wf = wifi_get_info();
+        graphics_fill_rect(x + 10, y + 120, NET_POPUP_W - 20, 82, 0xFFF7FAFD);
+        graphics_draw_rect(x + 10, y + 120, NET_POPUP_W - 20, 82, 0xFFD5E1EB);
+        graphics_draw_string(x + 16, y + 128, "Wi-Fi (802.11)", 0xFF334E65, 0, 1);
+
+        if (wf == NULL || wf->state == WIFI_STATE_ABSENT)
         {
-            graphics_draw_string(x + 12, y + 166, "Network password:", 0xFF334E65, 0, 1);
-            graphics_fill_rect(x + 12, y + 178, NET_POPUP_W - 24, 24, 0xFFFFFFFF);
-            graphics_draw_rect(x + 12, y + 178, NET_POPUP_W - 24, 24,
-                               net_password_focused ? 0xFF2B79B5 : 0xFF8CA6BA);
-            char masked[32];
-            size_t plen = strlen(net_password);
-            if (plen >= sizeof(masked)) plen = sizeof(masked) - 1;
-            for (size_t m = 0; m < plen; m++) masked[m] = '*';
-            masked[plen] = '\0';
-            graphics_draw_string(x + 18, y + 186,
-                                 plen > 0 ? masked : "(enter password)",
-                                 plen > 0 ? 0xFF1F384C : 0xFF93A6B5, 0, 1);
+            graphics_draw_string(x + 16, y + 146, "No Wi-Fi hardware detected", 0xFF7B8E9E, 0, 1);
+            graphics_draw_string(x + 16, y + 162, "Supported: RTL8180/85, Intel,", 0xFF7B8E9E, 0, 1);
+            graphics_draw_string(x + 16, y + 176, "RT5370/3070, RTL8852BE", 0xFF7B8E9E, 0, 1);
+        }
+        else if (wf->state == WIFI_STATE_NO_FIRMWARE || wf->state == WIFI_STATE_UNSUPPORTED_BUS)
+        {
+            graphics_draw_string(x + 16, y + 146, wf->name ? wf->name : "Wi-Fi Adapter", 0xFF1F384C, 0, 1);
+            graphics_draw_string(x + 16, y + 162, wf->status_text, 0xFF8B3A3A, 0, 1);
+        }
+        else
+        {
+            uint32_t apc = wifi_get_ap_count();
+            graphics_draw_string(x + 16, y + 146, wf->name ? wf->name : "Wi-Fi Adapter", 0xFF1F384C, 0, 1);
+            if (apc > 0)
+            {
+                const wifi_ap_t* ap = wifi_get_ap(0);
+                graphics_draw_string(x + 16, y + 162, ap ? ap->ssid : "", 0xFF1F6E43, 0, 1);
+            }
+            else
+            {
+                graphics_draw_string(x + 16, y + 162, wf->status_text, 0xFF5D768A, 0, 1);
+            }
+            widgets_draw_button(x + NET_POPUP_W - 76, y + 126, 58, 20, "Scan", WIDGET_STATE_NORMAL);
         }
 
         if (net_status_msg[0] != '\0')
             graphics_draw_string(x + 12, y + 218, net_status_msg, 0xFF284A66, 0, 1);
 
-        widgets_draw_button(x + 186, y + 212, 82, 26, "Connect", WIDGET_STATE_NORMAL);
+        widgets_draw_button(x + 186, y + 212, 82, 26,
+                            link_up ? "Reconnect" : "Connect", WIDGET_STATE_NORMAL);
     }
 
     GOROS_UNUSED(screen_w);
@@ -859,22 +1030,9 @@ void taskbar_initialize(void)
     hidden_popup_open = 0;
     clock_popup_open = 0;
     network_popup_open = 0;
-    net_password_focused = 0;
-    net_password[0] = '\0';
     net_status_msg[0] = '\0';
     const net_device_t* dev = net_get_device();
-    if (dev != NULL && dev->present && dev->link_up)
-    {
-        net_connected = 1;
-        net_active_index = 0;
-        net_selected_index = 0;
-    }
-    else
-    {
-        net_connected = 0;
-        net_active_index = -1;
-        net_selected_index = 0;
-    }
+    net_connected = (dev != NULL && dev->present && dev->link_up) ? 1 : 0;
     volume_last_nonzero = audio_get_volume() ? audio_get_volume() : 75;
     last_clock_poll = scheduler_get_ticks();
     taskbar_update_clock_text();
@@ -908,7 +1066,7 @@ void taskbar_render(void)
         if (window == NULL || !window->visible)
             continue;
 
-        if (x + TASKBAR_BUTTON_WIDTH > screen_width - 152)
+        if (x + TASKBAR_BUTTON_WIDTH > screen_width - 224)
             break;
 
         uint32_t background = window->focused
@@ -1057,15 +1215,26 @@ int taskbar_handle_click(int32_t x, int32_t y)
                 int32_t slider_x = x - (px + 18);
                 if (slider_x < 0) slider_x = 0;
                 if (slider_x > 194) slider_x = 194;
+                uint8_t prev = audio_get_volume();
                 uint8_t volume = (uint8_t)((slider_x * 100) / 194);
                 audio_set_volume(volume);
                 if (volume != 0) volume_last_nonzero = volume;
+                if (volume != prev && volume > 0)
+                    audio_play_notification();
             }
             else if (y >= py + 76)
             {
                 uint8_t volume = audio_get_volume();
-                if (volume == 0) audio_set_volume(volume_last_nonzero ? volume_last_nonzero : 75);
-                else { volume_last_nonzero = volume; audio_set_volume(0); }
+                if (volume == 0)
+                {
+                    audio_set_volume(volume_last_nonzero ? volume_last_nonzero : 75);
+                    audio_play_notification();
+                }
+                else
+                {
+                    volume_last_nonzero = volume;
+                    audio_set_volume(0);
+                }
             }
             compositor_invalidate();
             return 1;
@@ -1075,30 +1244,65 @@ int taskbar_handle_click(int32_t x, int32_t y)
 
     if (hidden_popup_open)
     {
+        taskbar_tray_item_t items[TRAY_ITEM_MAX];
+        int count = taskbar_collect_running_items(items, TRAY_ITEM_MAX);
+        int visible = (count > 10) ? 10 : count;
+        int32_t pw = TRAY_POPUP_W;
+        int32_t ph = taskbar_hidden_popup_h(count);
         int32_t px = taskbar_hidden_popup_x();
-        int32_t py = taskbar_hidden_popup_y();
-        if (widgets_point_in_rect(x, y, px, py, 194, 96))
+        int32_t py = taskbar_hidden_popup_y(count);
+        if (widgets_point_in_rect(x, y, px, py, (uint32_t)pw, (uint32_t)ph))
         {
-            int32_t rx = x - (px + 10);
-            int32_t ry = y - (py + 10);
-            if (rx >= 0 && ry >= 0)
+            if (y < py + TRAY_HEADER_H && x >= px + pw - 72)
             {
-                int col = rx / 44;
-                int row = ry / 40;
-                int idx = row * 4 + col;
-                if (col >= 0 && col < 4 && row >= 0 && row < 2)
+                taskmanager_open();
+                hidden_popup_open = 0;
+                compositor_invalidate();
+                return 1;
+            }
+            int32_t ry = y - (py + TRAY_HEADER_H + 4);
+            if (ry >= 0)
+            {
+                int idx = ry / TRAY_ROW_H;
+                if (idx >= 0 && idx < visible)
                 {
-                    switch (idx)
+                    taskbar_tray_item_t* it = &items[idx];
+                    if (it->kind == TRAY_ITEM_WINDOW)
                     {
-                        case 0: explorer_open_path("/C"); break;
-                        case 1: volume_popup_open = 1; break;
-                        case 2: controlpanel_open_item("Security and Maintenance"); break;
-                        case 3: network_popup_open = 1; break;
-                        case 4: taskmanager_open(); break;
-                        case 5: controlpanel_open(); break;
-                        case 6: notepad_open(); break;
-                        case 7: terminal_open(); break;
-                        default: break;
+                        gui_window_t* w = window_get_by_index(it->ref_id);
+                        if (w != NULL && w->visible)
+                        {
+                            if (x >= px + pw - 28)
+                            {
+                                if (w->on_close != NULL)
+                                    w->on_close(w);
+                                window_destroy(w);
+                            }
+                            else if (w->focused && !w->minimized)
+                            {
+                                window_minimize(w);
+                            }
+                            else
+                            {
+                                window_restore(w);
+                            }
+                        }
+                    }
+                    else if (it->kind == TRAY_ITEM_PROCESS)
+                    {
+                        taskmanager_open();
+                    }
+                    else if (it->kind == TRAY_ITEM_NET)
+                    {
+                        network_popup_open = 1;
+                    }
+                    else if (it->kind == TRAY_ITEM_AUDIO)
+                    {
+                        volume_popup_open = 1;
+                    }
+                    else if (it->kind == TRAY_ITEM_USB)
+                    {
+                        controlpanel_open_item("Device Manager");
                     }
                 }
             }
@@ -1125,40 +1329,26 @@ int taskbar_handle_click(int32_t x, int32_t y)
         if (widgets_point_in_rect(x, y, px, py, NET_POPUP_W, NET_POPUP_H))
         {
             /* Baglantiyi Kes butonu */
-            if (net_connected && widgets_point_in_rect(x, y, px + 168, py + 10, 98, 22))
+            if (net_is_link_up() && widgets_point_in_rect(x, y, px + 168, py + 10, 98, 22))
             {
                 net_set_link_up(0);
                 net_connected = 0;
-                net_active_index = -1;
-                net_password_focused = 0;
                 strncpy(net_status_msg, "Disconnected.", sizeof(net_status_msg) - 1);
                 compositor_invalidate();
                 return 1;
             }
-            /* Ag listesi satirlari */
-            for (int i = 0; i < (int)NET_LIST_COUNT; i++)
+            /* Wi-Fi Tara butonu */
+            if (wifi_is_present() &&
+                widgets_point_in_rect(x, y, px + NET_POPUP_W - 76, py + 126, 58, 20))
             {
-                int32_t row_y = py + 54 + i * 28;
-                if (widgets_point_in_rect(x, y, px + 10, row_y, NET_POPUP_W - 20, 26))
-                {
-                    net_selected_index = i;
-                    net_password[0] = '\0';
-                    net_password_focused = (net_list[i].secured != 0);
-                    net_status_msg[0] = '\0';
-                    compositor_invalidate();
-                    return 1;
-                }
-            }
-            /* Sifre kutusu */
-            if (net_selected_index >= 0 && net_selected_index < (int)NET_LIST_COUNT &&
-                net_list[net_selected_index].secured &&
-                widgets_point_in_rect(x, y, px + 12, py + 178, NET_POPUP_W - 24, 24))
-            {
-                net_password_focused = 1;
+                int rc = wifi_scan();
+                strncpy(net_status_msg,
+                        (rc == GOROS_OK) ? "Wi-Fi scan started." : "Wi-Fi scan unavailable.",
+                        sizeof(net_status_msg) - 1);
                 compositor_invalidate();
                 return 1;
             }
-            /* Baglan butonu */
+            /* Baglan / Yeniden Baglan butonu */
             if (widgets_point_in_rect(x, y, px + 186, py + 212, 82, 26))
             {
                 taskbar_network_connect_selected();
@@ -1168,7 +1358,6 @@ int taskbar_handle_click(int32_t x, int32_t y)
             return 1;
         }
         network_popup_open = 0;
-        net_password_focused = 0;
     }
 
     if (y >= bar_y && x >= screen_width - 216 && x < screen_width - 188)
@@ -1177,7 +1366,6 @@ int taskbar_handle_click(int32_t x, int32_t y)
         volume_popup_open = 0;
         clock_popup_open = 0;
         network_popup_open = 0;
-        net_password_focused = 0;
         compositor_invalidate();
         return 1;
     }
@@ -1187,12 +1375,6 @@ int taskbar_handle_click(int32_t x, int32_t y)
         volume_popup_open = 0;
         hidden_popup_open = 0;
         clock_popup_open = 0;
-        if (network_popup_open && net_selected_index >= 0 &&
-            net_selected_index < (int)NET_LIST_COUNT &&
-            net_list[net_selected_index].secured)
-            net_password_focused = 1;
-        else
-            net_password_focused = 0;
         compositor_invalidate();
         return 1;
     }
@@ -1202,7 +1384,6 @@ int taskbar_handle_click(int32_t x, int32_t y)
         hidden_popup_open = 0;
         clock_popup_open = 0;
         network_popup_open = 0;
-        net_password_focused = 0;
         compositor_invalidate();
         return 1;
     }
@@ -1222,7 +1403,6 @@ int taskbar_handle_click(int32_t x, int32_t y)
         volume_popup_open = 0;
         hidden_popup_open = 0;
         network_popup_open = 0;
-        net_password_focused = 0;
         compositor_invalidate();
         return 1;
     }
@@ -1230,7 +1410,6 @@ int taskbar_handle_click(int32_t x, int32_t y)
     if (volume_popup_open || hidden_popup_open || clock_popup_open || network_popup_open)
     {
         volume_popup_open = hidden_popup_open = clock_popup_open = network_popup_open = 0;
-        net_password_focused = 0;
         compositor_invalidate();
     }
 
@@ -1259,7 +1438,7 @@ int taskbar_handle_click(int32_t x, int32_t y)
         if (window == NULL || !window->visible)
             continue;
 
-        if (button_x + TASKBAR_BUTTON_WIDTH > screen_width - 152)
+        if (button_x + TASKBAR_BUTTON_WIDTH > screen_width - 224)
             break;
 
         if (widgets_point_in_rect(x, y, button_x, bar_y + 5,
@@ -1308,9 +1487,18 @@ int taskbar_handle_mouse_move(int32_t x, int32_t y, uint8_t buttons)
     int32_t slider_x = x - (px + 18);
     if (slider_x < 0) slider_x = 0;
     if (slider_x > 194) slider_x = 194;
+    uint8_t prev = audio_get_volume();
     uint8_t volume = (uint8_t)((slider_x * 100) / 194);
     audio_set_volume(volume);
     if (volume != 0) volume_last_nonzero = volume;
+
+    static uint64_t last_vol_chime = 0;
+    uint64_t now = scheduler_get_ticks();
+    if (volume != prev && volume > 0 && (now - last_vol_chime >= 180))
+    {
+        last_vol_chime = now;
+        audio_play_notification();
+    }
     compositor_invalidate();
     return 1;
 }
@@ -1379,34 +1567,8 @@ int taskbar_handle_key(char key)
     if (key == 27) /* ESC */
     {
         network_popup_open = 0;
-        net_password_focused = 0;
         compositor_invalidate();
         return 1;
-    }
-
-    if (net_password_focused)
-    {
-        size_t len = strlen(net_password);
-        if (key == '\b' || key == 127)
-        {
-            if (len > 0)
-                net_password[len - 1] = '\0';
-            compositor_invalidate();
-            return 1;
-        }
-        if (key == '\n' || key == '\r')
-        {
-            taskbar_network_connect_selected();
-            compositor_invalidate();
-            return 1;
-        }
-        if (key >= 32 && key <= 126 && len + 1 < sizeof(net_password))
-        {
-            net_password[len] = key;
-            net_password[len + 1] = '\0';
-            compositor_invalidate();
-            return 1;
-        }
     }
 
     return 1;
@@ -1442,8 +1604,61 @@ void taskbar_tick(void)
 {
     audio_tick();
     uint64_t now = scheduler_get_ticks();
+
+    /* USB hotplug detection (connect / disconnect sounds) */
+    static uint64_t last_usb_poll = 0;
+    static int usb_hotplug_init = 0;
+    static uint32_t last_usb_connected = 0;
+    if (now - last_usb_poll >= 750)
+    {
+        last_usb_poll = now;
+        extern void uhci_poll(void);
+        extern void xhci_poll(void);
+        extern const void* uhci_get_info(void);
+        extern const void* xhci_get_info(void);
+
+        uhci_poll();
+        xhci_poll();
+
+        typedef struct
+        {
+            int type;
+            const char* name;
+            int present;
+            uint32_t base_addr;
+            uint64_t mmio_base;
+            uint8_t irq;
+            uint8_t port_count;
+            uint8_t connected_ports;
+        } tb_usb_info_t;
+
+        const tb_usb_info_t* u = (const tb_usb_info_t*)uhci_get_info();
+        const tb_usb_info_t* x = (const tb_usb_info_t*)xhci_get_info();
+        uint32_t total = 0;
+        if (u != NULL && u->present) total += u->connected_ports;
+        if (x != NULL && x->present) total += x->connected_ports;
+
+        if (!usb_hotplug_init)
+        {
+            last_usb_connected = total;
+            usb_hotplug_init = 1;
+        }
+        else if (total > last_usb_connected)
+        {
+            last_usb_connected = total;
+            audio_play_usb_connect();
+            compositor_invalidate();
+        }
+        else if (total < last_usb_connected)
+        {
+            last_usb_connected = total;
+            audio_play_usb_disconnect();
+            compositor_invalidate();
+        }
+    }
+
     static uint64_t last_tm_poll = 0;
-    if (taskmanager_is_open() && (now - last_tm_poll >= 500))
+    if (taskmanager_is_open() && (now - last_tm_poll >= 250))
     {
         last_tm_poll = now;
         compositor_invalidate();
